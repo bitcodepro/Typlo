@@ -472,6 +472,8 @@ impl Editor {
             ui.id().with("annotations"),
             egui::Sense::click_and_drag(),
         );
+        // Resizing changes the allowed center even without zoom or pan input.
+        self.view.clamp(image_area, &self.image);
         self.zoom_and_pan(ui, &response, image_area);
         let rect = self.view.rect(image_area, &self.image);
         let painter = ui.painter_at(image_area);
@@ -1676,6 +1678,43 @@ mod width_field_tests {
             "double-click fits the image again"
         );
         assert_eq!(editor.history[editor.index].len(), 1, "clicks do not draw");
+    }
+
+    #[test]
+    fn widening_the_canvas_keeps_the_panned_image_over_the_right_edge() {
+        let profile = tempfile::tempdir().unwrap();
+        let context = egui::Context::default();
+        let mut editor = gallery_editor(profile.path(), &context);
+        editor.image = RgbaImage::new(200, 100);
+        editor.texture = texture(&context, &editor.image, "resize-test");
+
+        for (width, start_panned) in [(1128., true), (1728., false)] {
+            let _ = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 524.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let area = ui
+                        .available_rect_before_wrap()
+                        .shrink2(egui::vec2(GALLERY_GUTTER, 12.));
+                    if start_panned {
+                        editor.view.zoom_at(area, &editor.image, area.center(), 2.);
+                        editor.view.pan(area, &editor.image, egui::vec2(-5000., 0.));
+                    }
+
+                    // Only the window size changes; no wheel or drag event clamps the view.
+                    editor.canvas(ui, &context);
+                    let rect = editor.view.rect(area, &editor.image);
+                    assert_eq!(editor.view.zoom, 2.);
+                    assert!(rect.width() > area.width());
+                    assert!(
+                        (rect.right() - area.right()).abs() < 0.01,
+                        "the panned image should stay at the right edge: {rect:?}, {area:?}"
+                    );
+                },
+            );
+        }
     }
 
     #[test]
