@@ -195,6 +195,7 @@ fn run_image_editor(
                     )
                 }
                 .into(),
+                typing: false,
             }))
         }),
     )?;
@@ -227,6 +228,10 @@ struct Editor {
     width: f32,
     color: [u8; 3],
     status: String,
+    /// A text field (a line width being typed) had focus at the end of the
+    /// last frame. egui drops that focus on Esc before the next frame runs,
+    /// so this is how Esc knows it belonged to the field.
+    typing: bool,
 }
 
 impl Editor {
@@ -354,6 +359,25 @@ const COLORS: [(u32, &str, &str); 8] = [
 ];
 
 impl Editor {
+    /// What Esc does this frame: `None` when it was not pressed or a text
+    /// field (the line width being typed) takes it to cancel the typing;
+    /// `Some(false)` when it dropped the stroke being drawn; `Some(true)` when
+    /// the window should close.
+    fn escape(&mut self, context: &egui::Context) -> Option<bool> {
+        if self.typing
+            || context.text_edit_focused()
+            || !context.input(|input| input.key_pressed(egui::Key::Escape))
+        {
+            return None;
+        }
+        Some(self.draft.take().is_none())
+    }
+
+    /// Called at the end of every frame; see [`Editor::typing`].
+    fn remember_typing(&mut self, context: &egui::Context) {
+        self.typing = context.text_edit_focused();
+    }
+
     /// Left/Right browse the gallery, except while a text field (the line
     /// width being typed) has focus: there they move the text cursor.
     fn gallery_key_navigation(&self, context: &egui::Context) -> Option<isize> {
@@ -452,7 +476,9 @@ impl Editor {
                     .range(1.0..=32.0)
                     .speed(0.2)
                     .fixed_decimals(0)
-                    .suffix(" px"),
+                    .suffix(" px")
+                    // A typed width applies on Enter; Esc cancels it.
+                    .update_while_editing(false),
             )
             .on_hover_text(tr("paint.width", "Width"))
             .rect
@@ -801,8 +827,8 @@ impl eframe::App for Editor {
                 .input_mut(|input| crate::appearance::consume_shortcut_key(input, modifiers, key))
         };
         let ctrl = |button| key(Modifiers::CTRL, button);
-        if ui.input(|input| input.key_pressed(Key::Escape)) {
-            if self.draft.take().is_none() {
+        if let Some(close) = self.escape(&context) {
+            if close {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
             return;
@@ -970,6 +996,7 @@ impl eframe::App for Editor {
                 context.request_repaint();
             }
         }
+        self.remember_typing(&context);
     }
 }
 
@@ -1143,6 +1170,7 @@ mod tests {
             width: 5.,
             color: [255, 0, 0],
             status: String::new(),
+            typing: false,
         };
 
         writer.remove(current).unwrap();
@@ -1268,6 +1296,7 @@ mod width_field_tests {
             width: 5.,
             color: [255, 0, 0],
             status: String::new(),
+            typing: false,
         }
     }
 
@@ -1295,13 +1324,15 @@ mod width_field_tests {
         ]
     }
 
-    /// One frame as the window runs it: keys first, then the toolbar.
-    fn frame(
+    /// One frame as the window runs it: Esc first (it ends the frame when
+    /// it acts), then the arrows, then the toolbar. Returns what Esc did
+    /// and the arrow navigation.
+    fn run(
         editor: &mut Editor,
         context: &egui::Context,
         events: Vec<egui::Event>,
-    ) -> Option<isize> {
-        let mut navigate = None;
+    ) -> (Option<bool>, Option<isize>) {
+        let (mut escape, mut navigate) = (None, None);
         let _ = context.run_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1100., 760.))),
@@ -1309,13 +1340,28 @@ mod width_field_tests {
                 ..Default::default()
             },
             |ui| {
+                escape = editor.escape(ui.ctx());
+                if escape.is_some() {
+                    return;
+                }
                 navigate = editor.gallery_key_navigation(ui.ctx());
                 editor.gallery_toolbar(ui);
+                editor.remember_typing(ui.ctx());
             },
         );
         if let Some(direction) = navigate {
             editor.navigate(context, direction);
         }
+        (escape, navigate)
+    }
+
+    fn frame(
+        editor: &mut Editor,
+        context: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Option<isize> {
+        let (escape, navigate) = run(editor, context, events);
+        assert_eq!(escape, None, "no Esc in this frame");
         navigate
     }
 
@@ -1383,5 +1429,59 @@ mod width_field_tests {
             Some(-1)
         );
         assert_eq!(position(&editor), 0);
+    }
+
+    #[test]
+    fn esc_cancels_typing_a_width_and_only_then_closes_the_gallery() {
+        let profile = tempfile::tempdir().unwrap();
+        let context = egui::Context::default();
+        let mut editor = gallery_editor(profile.path(), &context);
+        // A drawing that Esc must not throw away with the window.
+        editor.commit(vec![Arc::new(Stroke {
+            tool: Tool::Pen,
+            color: [255, 0, 0],
+            width: 5.,
+            points: vec![Point { x: 0., y: 0. }, Point { x: 1., y: 1. }],
+        })]);
+
+        let field = width_field(&mut editor, &context);
+        for events in click(field.center()) {
+            frame(&mut editor, &context, events);
+        }
+        frame(&mut editor, &context, vec![]);
+        assert!(
+            context.text_edit_focused(),
+            "the click starts typing a width"
+        );
+        frame(&mut editor, &context, vec![egui::Event::Text("12".into())]);
+
+        let (escape, _) = run(&mut editor, &context, vec![key(egui::Key::Escape)]);
+        assert_eq!(
+            escape, None,
+            "Esc goes to the field, the gallery stays open"
+        );
+        frame(&mut editor, &context, vec![]);
+        assert!(!context.text_edit_focused(), "Esc ends typing");
+        assert_eq!(editor.width, 5., "the typed width is cancelled");
+        assert_eq!(editor.history[editor.index].len(), 1, "the drawing is kept");
+
+        let (escape, _) = run(&mut editor, &context, vec![key(egui::Key::Escape)]);
+        assert_eq!(escape, Some(true), "a second Esc closes the gallery");
+    }
+
+    #[test]
+    fn enter_applies_a_typed_width() {
+        let profile = tempfile::tempdir().unwrap();
+        let context = egui::Context::default();
+        let mut editor = gallery_editor(profile.path(), &context);
+        let field = width_field(&mut editor, &context);
+        for events in click(field.center()) {
+            frame(&mut editor, &context, events);
+        }
+        frame(&mut editor, &context, vec![]);
+        frame(&mut editor, &context, vec![egui::Event::Text("12".into())]);
+        frame(&mut editor, &context, vec![key(egui::Key::Enter)]);
+        frame(&mut editor, &context, vec![]);
+        assert_eq!(editor.width, 12.);
     }
 }
