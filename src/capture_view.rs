@@ -77,7 +77,32 @@ pub fn run_capture(profile: PathBuf, destination: &str, shape: CaptureShape) -> 
 
 pub fn run_editor(profile: &Path, for_save: bool) -> AppResult {
     let image = capture::load_last(profile)?;
-    run_image_editor(profile, for_save, image, String::new(), None)
+    let gallery = screenshot_gallery(profile, &image);
+    run_image_editor(profile, for_save, image, String::new(), gallery, true)
+}
+
+/// The new screenshot first, then the images in clipboard history, so the
+/// arrows also browse earlier screenshots. The screenshot is usually already
+/// the newest history image (it was copied); that copy is left out.
+fn screenshot_gallery(profile: &Path, screenshot: &RgbaImage) -> Option<Gallery> {
+    let store = History::open(profile).ok()?;
+    let mut ids = store.image_ids().ok()?;
+    if let Some(&newest) = ids.first()
+        && load_history_image(&store, newest).is_ok_and(|(image, _)| image == *screenshot)
+    {
+        ids.remove(0);
+    }
+    Some(Gallery {
+        store,
+        ids: std::iter::once(Entry::Capture)
+            .chain(ids.into_iter().map(Entry::History))
+            .collect(),
+        position: 0,
+        original: None,
+        capture: Some(screenshot.clone()),
+        annotations: HashMap::new(),
+        origin: None,
+    })
 }
 
 pub fn run_clipboard_images(profile: &Path, origin: usize, selected: Option<i64>) -> AppResult {
@@ -118,13 +143,14 @@ pub fn run_clipboard_images(profile: &Path, origin: usize, selected: Option<i64>
     let caption = original.editable_text();
     let gallery = Gallery {
         store,
-        ids,
+        ids: ids.into_iter().map(Entry::History).collect(),
         position,
-        original,
+        original: Some(original),
+        capture: None,
         annotations: HashMap::new(),
         origin: (origin != 0).then_some(origin),
     };
-    run_image_editor(profile, false, image, caption, Some(gallery))
+    run_image_editor(profile, false, image, caption, Some(gallery), false)
 }
 
 fn load_history_image(store: &History, id: i64) -> io::Result<(RgbaImage, clipio::Clip)> {
@@ -138,13 +164,13 @@ fn run_image_editor(
     image: RgbaImage,
     caption: String,
     gallery: Option<Gallery>,
+    screenshot: bool,
 ) -> AppResult {
     let appearance = crate::locale::load(profile);
-    let browsing_history = gallery.is_some();
-    let title = if browsing_history {
-        tr("rust.clipboardImages.title", "Clipboard images")
-    } else {
+    let title = if screenshot {
         tr("paint.title", "Screenshot editor")
+    } else {
+        tr("rust.clipboardImages.title", "Clipboard images")
     };
     let profile = profile.to_owned();
     let options = eframe::NativeOptions {
@@ -159,10 +185,10 @@ fn run_image_editor(
         &format!("Typlo — {title}"),
         options,
         Box::new(move |creation| {
-            if browsing_history {
-                crate::windows::mark_clipboard_images(hwnd(creation) as usize);
-            } else {
+            if screenshot {
                 crate::windows::mark_screenshot_editor(hwnd(creation) as usize);
+            } else {
+                crate::windows::mark_clipboard_images(hwnd(creation) as usize);
             }
             crate::appearance::configure(&creation.egui_ctx);
             crate::locale::theme(&creation.egui_ctx, appearance.ui_theme);
@@ -172,7 +198,6 @@ fn run_image_editor(
                 profile,
                 for_save,
                 gallery,
-                title,
                 image,
                 caption,
                 history: vec![Vec::new()],
@@ -181,7 +206,7 @@ fn run_image_editor(
                 tool: Tool::Pen,
                 width: 5.,
                 color: [239, 68, 68],
-                status: if browsing_history {
+                status: if !screenshot {
                     ""
                 } else if for_save {
                     tr(
@@ -196,6 +221,8 @@ fn run_image_editor(
                 }
                 .into(),
                 typing: false,
+                view: View::default(),
+                screenshot,
             }))
         }),
     )?;
@@ -204,20 +231,46 @@ fn run_image_editor(
 
 type UndoHistory = Vec<Vec<Arc<Stroke>>>;
 
+/// One image the arrows can show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Entry {
+    /// The screenshot just taken, which may not be in history yet.
+    Capture,
+    History(i64),
+}
+
 struct Gallery {
     store: History,
-    ids: Vec<i64>,
+    ids: Vec<Entry>,
     position: usize,
-    original: clipio::Clip,
-    annotations: HashMap<i64, (UndoHistory, usize)>,
+    /// The clip of the shown history image, copied as it was when nothing
+    /// is drawn on it; `None` for the new screenshot.
+    original: Option<clipio::Clip>,
+    /// The new screenshot, for [`Entry::Capture`].
+    capture: Option<RgbaImage>,
+    annotations: HashMap<Entry, (UndoHistory, usize)>,
     origin: Option<usize>,
+}
+
+impl Gallery {
+    fn load(&self, entry: Entry) -> io::Result<(RgbaImage, Option<clipio::Clip>)> {
+        match entry {
+            Entry::Capture => self
+                .capture
+                .clone()
+                .map(|image| (image, None))
+                .ok_or_else(|| io::ErrorKind::NotFound.into()),
+            Entry::History(id) => {
+                load_history_image(&self.store, id).map(|(image, clip)| (image, Some(clip)))
+            }
+        }
+    }
 }
 
 struct Editor {
     profile: PathBuf,
     for_save: bool,
     gallery: Option<Gallery>,
-    title: &'static str,
     image: RgbaImage,
     caption: String,
     texture: TextureHandle,
@@ -232,6 +285,10 @@ struct Editor {
     /// last frame. egui drops that focus on Esc before the next frame runs,
     /// so this is how Esc knows it belonged to the field.
     typing: bool,
+    /// Zoom and position of the image, reset for each image.
+    view: View,
+    /// Opened after a capture: offers a new capture and says what was copied.
+    screenshot: bool,
 }
 
 impl Editor {
@@ -245,7 +302,7 @@ impl Editor {
                 break;
             };
             position = next;
-            let Ok((image, original)) = load_history_image(&gallery.store, id) else {
+            let Ok((image, original)) = gallery.load(id) else {
                 continue;
             };
             let outgoing = gallery.ids[gallery.position];
@@ -265,9 +322,13 @@ impl Editor {
             gallery.position = position;
             self.texture = texture(context, &image, "clipboard-image");
             self.image = image;
-            self.caption = original.editable_text();
+            self.caption = original
+                .as_ref()
+                .map(clipio::Clip::editable_text)
+                .unwrap_or_default();
             gallery.original = original;
             self.status.clear();
+            self.view = View::default();
             return;
         }
     }
@@ -286,7 +347,7 @@ impl Editor {
         self.gallery
             .as_ref()
             .filter(|_| self.history[self.index].is_empty())
-            .map(|gallery| &gallery.original)
+            .and_then(|gallery| gallery.original.as_ref())
     }
 
     fn copy(&self, window: HWND) -> io::Result<()> {
@@ -371,6 +432,134 @@ impl Editor {
             return None;
         }
         Some(self.draft.take().is_none())
+    }
+
+    /// Wheel (or pinch) zooms around the pointer, the right or middle button
+    /// drags the zoomed image, a double click fits it to the window again.
+    fn zoom_and_pan(&mut self, ui: &egui::Ui, response: &egui::Response, area: Rect) {
+        if let Some(pointer) = response.hover_pos() {
+            let (scroll, pinch) =
+                ui.input(|input| (input.smooth_scroll_delta.y, input.zoom_delta()));
+            let factor = if pinch != 1. {
+                pinch
+            } else {
+                (scroll * WHEEL_ZOOM).exp()
+            };
+            if factor != 1. {
+                self.view.zoom_at(area, &self.image, pointer, factor);
+                ui.ctx().request_repaint();
+            }
+        }
+        if response.dragged_by(egui::PointerButton::Secondary)
+            || response.dragged_by(egui::PointerButton::Middle)
+        {
+            self.view.pan(area, &self.image, response.drag_delta());
+        }
+        if response.double_clicked() {
+            self.view = View::default();
+        }
+    }
+
+    /// The image with its drawings, zoom and pan, and the previous/next
+    /// arrows beside it.
+    fn canvas(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
+        let backdrop = ui.available_rect_before_wrap();
+        ui.painter()
+            .rect_filled(backdrop, 0, crate::appearance::rgb(0x181d27));
+        let image_area = backdrop.shrink2(egui::vec2(GALLERY_GUTTER, 12.));
+        let response = ui.interact(
+            image_area,
+            ui.id().with("annotations"),
+            egui::Sense::click_and_drag(),
+        );
+        self.zoom_and_pan(ui, &response, image_area);
+        let rect = self.view.rect(image_area, &self.image);
+        let painter = ui.painter_at(image_area);
+        paint_image(&painter, &self.texture, rect);
+        let visible = rect.intersect(image_area);
+        let panning = response.dragged_by(egui::PointerButton::Secondary)
+            || response.dragged_by(egui::PointerButton::Middle);
+        if panning {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if response
+            .hover_pos()
+            .is_some_and(|position| visible.contains(position))
+        {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && self.history[self.index].len() < 512
+            && let Some(start) = ui.input(|input| input.pointer.press_origin())
+            && visible.contains(start)
+        {
+            self.draft = Some(Stroke {
+                tool: self.tool,
+                color: self.color,
+                width: self.width,
+                points: vec![to_pixel(start, rect, &self.image)],
+            });
+        }
+        if (response.dragged_by(egui::PointerButton::Primary)
+            || response.drag_stopped_by(egui::PointerButton::Primary))
+            && let Some(stroke) = &mut self.draft
+            && let Some(position) = ui.input(|input| input.pointer.latest_pos())
+        {
+            add_point(
+                &mut stroke.points,
+                to_pixel(position, rect, &self.image),
+                matches!(stroke.tool, Tool::Arrow | Tool::Rectangle),
+            );
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary)
+            && let Some(stroke) = self.draft.take()
+        {
+            let mut strokes = self.history[self.index].clone();
+            strokes.push(Arc::new(stroke));
+            self.commit(strokes);
+        }
+        for stroke in self.history[self.index]
+            .iter()
+            .map(Arc::as_ref)
+            .chain(self.draft.iter())
+        {
+            let [r, g, b] = stroke.color;
+            let style = egui::Stroke::new(
+                stroke.width * rect.width() / self.image.width() as f32,
+                Color32::from_rgba_unmultiplied(r, g, b, stroke.alpha()),
+            );
+            for path in stroke.paths() {
+                painter.add(egui::Shape::line(
+                    path.into_iter()
+                        .map(|point| from_pixel(point, rect, &self.image))
+                        .collect(),
+                    style,
+                ));
+            }
+        }
+        if let Some(gallery) = &self.gallery
+            && self.draft.is_none()
+        {
+            let (position, count) = (gallery.position, gallery.ids.len());
+            let y = backdrop.center().y;
+            let previous = gallery_arrow(
+                ui,
+                egui::pos2(backdrop.left() + GALLERY_GUTTER / 2., y),
+                false,
+                position > 0,
+                tr("rust.clipboardImages.previous", "Previous image"),
+            );
+            let next = gallery_arrow(
+                ui,
+                egui::pos2(backdrop.right() - GALLERY_GUTTER / 2., y),
+                true,
+                position + 1 < count,
+                tr("rust.clipboardImages.next", "Next image"),
+            );
+            if let Some(direction) = previous.then_some(-1).or(next.then_some(1)) {
+                self.navigate(context, direction);
+                context.request_repaint();
+            }
+        }
     }
 
     /// Called at the end of every frame; see [`Editor::typing`].
@@ -498,12 +687,15 @@ impl Editor {
             .clicked();
     }
 
-    /// Clipboard images: caption or status on the left, position and size
-    /// on the right, in one thin row.
-    fn gallery_footer(&self, ui: &mut egui::Ui) {
-        let Some(gallery) = &self.gallery else {
-            return;
-        };
+    /// One thin row: new capture buttons (after a screenshot), caption or
+    /// status on the left; position, size and zoom on the right.
+    fn gallery_footer(&self, ui: &mut egui::Ui) -> Option<CaptureShape> {
+        let mut retake = None;
+        let position = self
+            .gallery
+            .as_ref()
+            .map(|gallery| format!("{} / {}  ·  ", gallery.position + 1, gallery.ids.len()))
+            .unwrap_or_default();
         egui::Panel::bottom("gallery-footer")
             .frame(egui::Frame::new().fill(ui.visuals().panel_fill))
             .show_separator_line(true)
@@ -518,22 +710,59 @@ impl Editor {
                                 |ui| {
                                     ui.label(
                                         egui::RichText::new(format!(
-                                            "{} / {}  ·  {} × {} px",
-                                            gallery.position + 1,
-                                            gallery.ids.len(),
+                                            "{position}{} × {} px{}",
                                             self.image.width(),
                                             self.image.height(),
+                                            if self.view.is_zoomed() {
+                                                format!(
+                                                    "  ·  {:.0}%",
+                                                    self.view.zoom * 100.
+                                                )
+                                            } else {
+                                                String::new()
+                                            },
                                         ))
                                         .size(12.)
                                         .color(muted),
                                     )
-                                    .on_hover_text(tr(
-                                        "paint.keys",
-                                        "Ctrl+Z undo · Ctrl+Y redo · Esc close",
+                                    .on_hover_text(format!(
+                                        "{}\n{}",
+                                        tr(
+                                            "rust.clipboardImages.zoomHint",
+                                            "Wheel to zoom · drag with the right button to move · double-click to fit",
+                                        ),
+                                        tr(
+                                            "paint.keys",
+                                            "Ctrl+Z undo · Ctrl+Y redo · Esc close",
+                                        )
                                     ));
                                     ui.with_layout(
                                         egui::Layout::left_to_right(egui::Align::Center),
                                         |ui| {
+                                            if self.screenshot {
+                                                for (shape, label) in [
+                                                    (
+                                                        CaptureShape::Rectangle,
+                                                        tr("capture.rectangle", "Rectangle"),
+                                                    ),
+                                                    (
+                                                        CaptureShape::Free,
+                                                        tr("capture.freehand", "Freehand"),
+                                                    ),
+                                                ] {
+                                                    if ui
+                                                        .small_button(label)
+                                                        .on_hover_text(tr(
+                                                            "paint.retake",
+                                                            "New capture",
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        retake = Some(shape);
+                                                    }
+                                                }
+                                                ui.add_space(8.);
+                                            }
                                             if !self.status.is_empty() {
                                                 ui.label(
                                                     egui::RichText::new(&self.status)
@@ -556,155 +785,6 @@ impl Editor {
                                                 .on_hover_text(&self.caption);
                                             }
                                         },
-                                    );
-                                },
-                            );
-                        });
-                    });
-            });
-    }
-
-    fn editor_header(
-        &mut self,
-        ui: &mut egui::Ui,
-        copy_clicked: &mut bool,
-        save_clicked: &mut bool,
-        undo: &mut bool,
-        redo: &mut bool,
-        clear: &mut bool,
-    ) {
-        egui::Frame::new()
-            .inner_margin(egui::Margin::symmetric(22, 12))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(self.title).size(24.).strong());
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} × {} px · PNG / JPEG {}%",
-                                self.image.width(),
-                                self.image.height(),
-                                capture::JPEG_QUALITY,
-                            ))
-                            .size(12.),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        *save_clicked = ui
-                            .button(tr("capture.save", "Save JPEG…"))
-                            .on_hover_text("Ctrl+S")
-                            .clicked();
-                        *copy_clicked = ui
-                            .button(tr("capture.copy", "Copy"))
-                            .on_hover_text("Ctrl+C")
-                            .clicked();
-                    });
-                });
-                if !self.caption.is_empty() {
-                    ui.add(
-                        egui::Label::new(self.caption.lines().next().unwrap_or_default())
-                            .truncate(),
-                    )
-                    .on_hover_text(&self.caption);
-                }
-                ui.add_space(8.);
-                egui::Frame::new()
-                    .corner_radius(10)
-                    .fill(Color32::from_gray(128).gamma_multiply(0.10))
-                    .inner_margin(12_f32)
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            for (tool, symbol, key, fallback) in TOOLS {
-                                ui.selectable_value(
-                                    &mut self.tool,
-                                    tool,
-                                    format!("{symbol}  {}", tr(key, fallback)),
-                                );
-                            }
-                            ui.separator();
-                            for (rgb, key, fallback) in COLORS {
-                                let color = crate::appearance::rgb(rgb);
-                                let selected = self.color == rgb_bytes(rgb);
-                                let outline = egui::Stroke::new(
-                                    if selected { 3_f32 } else { 1_f32 },
-                                    if selected {
-                                        crate::appearance::rgb(0x3b82f6)
-                                    } else {
-                                        Color32::GRAY
-                                    },
-                                );
-                                let button = egui::Button::new("")
-                                    .fill(color)
-                                    .stroke(outline)
-                                    .min_size(egui::Vec2::splat(28.));
-                                if ui.add(button).on_hover_text(tr(key, fallback)).clicked() {
-                                    self.color = rgb_bytes(rgb);
-                                }
-                            }
-                            ui.end_row();
-                            ui.label(tr("paint.width", "Width"));
-                            ui.add(
-                                egui::Slider::new(&mut self.width, 1.0..=32.0)
-                                    .step_by(1.)
-                                    .suffix(" px"),
-                            );
-                            *undo = ui
-                                .add_enabled(self.index > 0, egui::Button::new("↶"))
-                                .on_hover_text(tr("paint.undo", "Undo"))
-                                .clicked();
-                            *redo = ui
-                                .add_enabled(
-                                    self.index + 1 < self.history.len(),
-                                    egui::Button::new("↷"),
-                                )
-                                .on_hover_text(tr("paint.redo", "Redo"))
-                                .clicked();
-                            *clear = ui
-                                .add_enabled(
-                                    !self.history[self.index].is_empty(),
-                                    egui::Button::new(tr("paint.clear", "Clear drawings")),
-                                )
-                                .clicked();
-                        });
-                    });
-            });
-    }
-
-    /// The screenshot editor's footer: status, new capture buttons and keys.
-    fn editor_footer(&self, ui: &mut egui::Ui) -> Option<CaptureShape> {
-        let mut retake = None;
-        egui::Panel::bottom("paint-footer")
-            .show_separator_line(false)
-            .show_inside(ui, |ui| {
-                egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(22, 10))
-                    .show(ui, |ui| {
-                        ui.label(egui::RichText::new(&self.status).size(12.));
-                        ui.horizontal(|ui| {
-                            for (shape, label) in [
-                                (
-                                    CaptureShape::Rectangle,
-                                    tr("capture.rectangle", "Rectangle"),
-                                ),
-                                (CaptureShape::Free, tr("capture.freehand", "Freehand")),
-                            ] {
-                                if ui
-                                    .button(label)
-                                    .on_hover_text(tr("paint.retake", "New capture"))
-                                    .clicked()
-                                {
-                                    retake = Some(shape);
-                                }
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new(tr(
-                                            "paint.keys",
-                                            "Ctrl+Z undo · Ctrl+Y redo · Esc close",
-                                        ))
-                                        .size(11.),
                                     );
                                 },
                             );
@@ -839,27 +919,13 @@ impl eframe::App for Editor {
         let mut undo = false;
         let mut redo = false;
         let mut clear = false;
-        let mut retake = None;
-        let browsing_history = self.gallery.is_some();
-        if browsing_history {
-            let actions = self.gallery_toolbar(ui);
-            copy_clicked = actions.copy;
-            save_clicked = actions.save;
-            undo = actions.undo;
-            redo = actions.redo;
-            clear = actions.clear;
-            self.gallery_footer(ui);
-        } else {
-            self.editor_header(
-                ui,
-                &mut copy_clicked,
-                &mut save_clicked,
-                &mut undo,
-                &mut redo,
-                &mut clear,
-            );
-            retake = self.editor_footer(ui);
-        }
+        let actions = self.gallery_toolbar(ui);
+        copy_clicked |= actions.copy;
+        save_clicked |= actions.save;
+        undo |= actions.undo;
+        redo |= actions.redo;
+        clear |= actions.clear;
+        let retake = self.gallery_footer(ui);
         if self.draft.is_none() {
             let shift_redo = key(Modifiers::CTRL | Modifiers::SHIFT, Key::Z);
             if (redo || shift_redo || ctrl(Key::Y)) && self.index + 1 < self.history.len() {
@@ -899,104 +965,77 @@ impl eframe::App for Editor {
             self.navigate(&context, direction);
             context.request_repaint();
         }
-        let backdrop = if browsing_history {
-            ui.available_rect_before_wrap()
-        } else {
-            ui.available_rect_before_wrap().shrink2(egui::vec2(22., 0.))
-        };
-        ui.painter().rect_filled(
-            backdrop,
-            if browsing_history { 0 } else { 10 },
-            crate::appearance::rgb(0x181d27),
-        );
-        let image_area = if browsing_history {
-            backdrop.shrink2(egui::vec2(GALLERY_GUTTER, 12.))
-        } else {
-            backdrop.shrink(20.)
-        };
-        let rect = fit(image_area, &self.image);
-        let painter = ui.painter_at(rect);
-        paint_image(&painter, &self.texture, rect);
-        let response = ui.interact(
-            rect,
-            ui.id().with("annotations"),
-            egui::Sense::click_and_drag(),
-        );
-        if response.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-        }
-        if response.drag_started()
-            && self.history[self.index].len() < 512
-            && let Some(start) = ui.input(|input| input.pointer.press_origin())
-        {
-            self.draft = Some(Stroke {
-                tool: self.tool,
-                color: self.color,
-                width: self.width,
-                points: vec![to_pixel(start, rect, &self.image)],
-            });
-        }
-        if (response.dragged() || response.drag_stopped())
-            && let Some(stroke) = &mut self.draft
-            && let Some(position) = ui.input(|input| input.pointer.latest_pos())
-        {
-            add_point(
-                &mut stroke.points,
-                to_pixel(position, rect, &self.image),
-                matches!(stroke.tool, Tool::Arrow | Tool::Rectangle),
-            );
-        }
-        if response.drag_stopped()
-            && let Some(stroke) = self.draft.take()
-        {
-            let mut strokes = self.history[self.index].clone();
-            strokes.push(Arc::new(stroke));
-            self.commit(strokes);
-        }
-        for stroke in self.history[self.index]
-            .iter()
-            .map(Arc::as_ref)
-            .chain(self.draft.iter())
-        {
-            let [r, g, b] = stroke.color;
-            let style = egui::Stroke::new(
-                stroke.width * rect.width() / self.image.width() as f32,
-                Color32::from_rgba_unmultiplied(r, g, b, stroke.alpha()),
-            );
-            for path in stroke.paths() {
-                painter.add(egui::Shape::line(
-                    path.into_iter()
-                        .map(|point| from_pixel(point, rect, &self.image))
-                        .collect(),
-                    style,
-                ));
-            }
-        }
-        if let Some(gallery) = &self.gallery
-            && self.draft.is_none()
-        {
-            let (position, count) = (gallery.position, gallery.ids.len());
-            let y = backdrop.center().y;
-            let previous = gallery_arrow(
-                ui,
-                egui::pos2(backdrop.left() + GALLERY_GUTTER / 2., y),
-                false,
-                position > 0,
-                tr("rust.clipboardImages.previous", "Previous image"),
-            );
-            let next = gallery_arrow(
-                ui,
-                egui::pos2(backdrop.right() - GALLERY_GUTTER / 2., y),
-                true,
-                position + 1 < count,
-                tr("rust.clipboardImages.next", "Next image"),
-            );
-            if let Some(direction) = previous.then_some(-1).or(next.then_some(1)) {
-                self.navigate(&context, direction);
-                context.request_repaint();
-            }
-        }
+        self.canvas(ui, &context);
         self.remember_typing(&context);
+    }
+}
+
+/// Zoom per point of wheel scroll; one wheel notch (50 points) is about 1.16×.
+const WHEEL_ZOOM: f32 = 0.003;
+/// The closest zoom, relative to the image fitted in the window.
+const MAX_ZOOM: f32 = 32.;
+
+/// How the image sits in its area: `zoom` 1 fits it, and `center` is the
+/// image point (0..1 on both axes) shown at the middle of the area.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct View {
+    zoom: f32,
+    center: Vec2,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            zoom: 1.,
+            center: Vec2::splat(0.5),
+        }
+    }
+}
+
+impl View {
+    fn is_zoomed(&self) -> bool {
+        self.zoom > 1.001
+    }
+
+    fn size(&self, area: Rect, image: &RgbaImage) -> Vec2 {
+        fit(area, image).size() * self.zoom
+    }
+
+    /// Where the whole image is painted; parts outside `area` are clipped.
+    fn rect(&self, area: Rect, image: &RgbaImage) -> Rect {
+        let size = self.size(area, image);
+        Rect::from_min_size(area.center() - self.center * size, size)
+    }
+
+    /// Keeps the image over the whole area on an axis where it is larger,
+    /// and centred on an axis where it is smaller.
+    fn clamp(&mut self, area: Rect, image: &RgbaImage) {
+        let size = self.size(area, image);
+        let half = area.size() / (size * 2.);
+        for axis in 0..2 {
+            self.center[axis] = if half[axis] >= 0.5 {
+                0.5
+            } else {
+                self.center[axis].clamp(half[axis], 1. - half[axis])
+            };
+        }
+    }
+
+    /// Zooms by `factor`, keeping the image point under `pointer` in place.
+    fn zoom_at(&mut self, area: Rect, image: &RgbaImage, pointer: Pos2, factor: f32) {
+        let rect = self.rect(area, image);
+        let point = (pointer - rect.min) / rect.size();
+        self.zoom = (self.zoom * factor).clamp(1., MAX_ZOOM);
+        let size = self.size(area, image);
+        let min = pointer - point * size;
+        self.center = (area.center() - min) / size;
+        self.clamp(area, image);
+    }
+
+    /// Moves the image with the pointer by `delta` screen points.
+    fn pan(&mut self, area: Rect, image: &RgbaImage, delta: Vec2) {
+        self.center -= delta / self.size(area, image);
+        self.clamp(area, image);
     }
 }
 
@@ -1153,13 +1192,13 @@ mod tests {
             for_save: false,
             gallery: Some(Gallery {
                 store,
-                ids,
+                ids: ids.into_iter().map(Entry::History).collect(),
                 position: 0,
-                original,
+                original: Some(original),
+                capture: None,
                 annotations: HashMap::new(),
                 origin: None,
             }),
-            title: "",
             texture: texture(&context, &image, "test"),
             image,
             caption: "Green\n".into(),
@@ -1171,6 +1210,8 @@ mod tests {
             color: [255, 0, 0],
             status: String::new(),
             typing: false,
+            view: View::default(),
+            screenshot: false,
         };
 
         writer.remove(current).unwrap();
@@ -1279,13 +1320,13 @@ mod width_field_tests {
             for_save: false,
             gallery: Some(Gallery {
                 store,
-                ids,
+                ids: ids.into_iter().map(Entry::History).collect(),
                 position: 1,
-                original,
+                original: Some(original),
+                capture: None,
                 annotations: HashMap::new(),
                 origin: None,
             }),
-            title: "",
             texture: texture(context, &image, "test"),
             image,
             caption: String::new(),
@@ -1297,6 +1338,8 @@ mod width_field_tests {
             color: [255, 0, 0],
             status: String::new(),
             typing: false,
+            view: View::default(),
+            screenshot: false,
         }
     }
 
@@ -1483,5 +1526,211 @@ mod width_field_tests {
         frame(&mut editor, &context, vec![key(egui::Key::Enter)]);
         frame(&mut editor, &context, vec![]);
         assert_eq!(editor.width, 12.);
+    }
+
+    /// Frames of the image area alone, at 60 fps, with these events.
+    fn canvas_frames(editor: &mut Editor, context: &egui::Context, frames: Vec<Vec<egui::Event>>) {
+        for events in frames {
+            let time = context.input(|input| input.time) + 1. / 60.;
+            let _ = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1100., 760.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| editor.canvas(ui, context),
+            );
+        }
+    }
+
+    fn drag(button: egui::PointerButton, from: Pos2, to: Pos2) -> Vec<Vec<egui::Event>> {
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let mut frames = vec![
+            vec![egui::Event::PointerMoved(from)],
+            vec![press(from, true)],
+        ];
+        for step in 1..=10 {
+            frames.push(vec![egui::Event::PointerMoved(
+                from.lerp(to, step as f32 / 10.),
+            )]);
+        }
+        frames.push(vec![press(to, false)]);
+        frames.push(vec![]);
+        frames
+    }
+
+    #[test]
+    fn zooming_keeps_the_point_under_the_pointer_and_stays_in_bounds() {
+        let image = RgbaImage::new(200, 100);
+        let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 500.));
+        let mut view = View::default();
+        assert_eq!(view.rect(area, &image), area, "zoom 1 fits the image");
+
+        let pointer = egui::pos2(250., 125.);
+        view.zoom_at(area, &image, pointer, 2.);
+        let rect = view.rect(area, &image);
+        assert_eq!(view.zoom, 2.);
+        let under = (pointer - rect.min) / rect.size();
+        assert!(
+            (under - egui::vec2(0.25, 0.25)).length() < 1e-4,
+            "{under:?}"
+        );
+
+        view.pan(area, &image, egui::vec2(5000., 0.));
+        assert_eq!(
+            view.rect(area, &image).left(),
+            area.left(),
+            "no gap on the left"
+        );
+        view.pan(area, &image, egui::vec2(-5000., -5000.));
+        let rect = view.rect(area, &image);
+        assert_eq!((rect.right(), rect.bottom()), (area.right(), area.bottom()));
+
+        view.zoom_at(area, &image, pointer, 1000.);
+        assert_eq!(view.zoom, MAX_ZOOM);
+        view.zoom_at(area, &image, pointer, 0.0001);
+        assert_eq!(view, View::default(), "zooming out ends fitted and centred");
+    }
+
+    #[test]
+    fn wheel_zooms_right_drag_pans_left_drag_draws_double_click_fits() {
+        let profile = tempfile::tempdir().unwrap();
+        let context = egui::Context::default();
+        let mut editor = gallery_editor(profile.path(), &context);
+        let center = egui::pos2(550., 380.);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0., 3.),
+            phase: egui::TouchPhase::Move,
+            modifiers: Default::default(),
+        };
+        let mut frames = vec![vec![egui::Event::PointerMoved(center)], vec![wheel]];
+        frames.extend((0..40).map(|_| vec![]));
+        canvas_frames(&mut editor, &context, frames);
+        assert!(
+            editor.view.zoom > 1.2,
+            "the wheel zooms in: {:?}",
+            editor.view
+        );
+
+        let before = editor.view;
+        canvas_frames(
+            &mut editor,
+            &context,
+            drag(
+                egui::PointerButton::Secondary,
+                center,
+                center + egui::vec2(120., 60.),
+            ),
+        );
+        assert_ne!(
+            editor.view.center, before.center,
+            "the right button moves the image"
+        );
+        assert_eq!(editor.view.zoom, before.zoom);
+        assert!(
+            editor.history[editor.index].is_empty(),
+            "moving does not draw"
+        );
+        assert!(editor.draft.is_none(), "moving does not start a stroke");
+
+        let before = editor.view;
+        canvas_frames(
+            &mut editor,
+            &context,
+            drag(
+                egui::PointerButton::Primary,
+                center,
+                center + egui::vec2(80., 0.),
+            ),
+        );
+        assert_eq!(
+            editor.history[editor.index].len(),
+            1,
+            "the left button draws"
+        );
+        assert_eq!(editor.view, before, "drawing does not move the image");
+
+        let click = |pressed| {
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }]
+        };
+        canvas_frames(
+            &mut editor,
+            &context,
+            vec![click(true), click(false), click(true), click(false), vec![]],
+        );
+        assert_eq!(
+            editor.view,
+            View::default(),
+            "double-click fits the image again"
+        );
+        assert_eq!(editor.history[editor.index].len(), 1, "clicks do not draw");
+    }
+
+    #[test]
+    fn switching_images_resets_the_zoom() {
+        let profile = tempfile::tempdir().unwrap();
+        let context = egui::Context::default();
+        let mut editor = gallery_editor(profile.path(), &context);
+        let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        editor.view.zoom_at(area, &editor.image, area.center(), 4.);
+        editor.navigate(&context, 1);
+        assert_eq!(editor.view, View::default());
+    }
+
+    #[test]
+    fn the_screenshot_editor_browses_history_after_the_new_screenshot() {
+        let profile = tempfile::tempdir().unwrap();
+        let context = egui::Context::default();
+        // History: red, green, blue; blue is the newest and is the screenshot
+        // that was just copied.
+        let editor = gallery_editor(profile.path(), &context);
+        drop(editor);
+        let blue = RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 255, 255]));
+        let gallery = screenshot_gallery(profile.path(), &blue).unwrap();
+        assert_eq!(
+            gallery.ids.len(),
+            3,
+            "the copied screenshot is not shown twice"
+        );
+        assert_eq!(gallery.ids[0], Entry::Capture);
+
+        let fresh = RgbaImage::from_pixel(3, 1, image::Rgba([9, 9, 9, 255]));
+        let gallery = screenshot_gallery(profile.path(), &fresh).unwrap();
+        assert_eq!(
+            gallery.ids.len(),
+            4,
+            "a screenshot not in history yet comes first"
+        );
+
+        let mut editor = gallery_editor(profile.path(), &context);
+        editor.gallery = Some(gallery);
+        editor.image = fresh.clone();
+        editor.navigate(&context, 1);
+        assert_eq!(
+            editor.image,
+            RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 255, 255]))
+        );
+        assert!(
+            editor.original_for_copy().is_some(),
+            "history images copy their clip"
+        );
+        editor.navigate(&context, -1);
+        assert_eq!(editor.image, fresh, "back to the new screenshot");
+        assert!(
+            editor.original_for_copy().is_none(),
+            "the new screenshot is copied as an image"
+        );
     }
 }
