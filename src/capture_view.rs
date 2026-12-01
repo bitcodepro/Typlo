@@ -438,13 +438,8 @@ impl Editor {
     /// drags the zoomed image, a double click fits it to the window again.
     fn zoom_and_pan(&mut self, ui: &egui::Ui, response: &egui::Response, area: Rect) {
         if let Some(pointer) = response.hover_pos() {
-            let (scroll, pinch) =
-                ui.input(|input| (input.smooth_scroll_delta.y, input.zoom_delta()));
-            let factor = if pinch != 1. {
-                pinch
-            } else {
-                (scroll * WHEEL_ZOOM).exp()
-            };
+            let options = ui.ctx().options(|options| options.input_options);
+            let factor = ui.input(|input| image_zoom_factor(input, options));
             if factor != 1. {
                 self.view.zoom_at(area, &self.image, pointer, factor);
                 ui.ctx().request_repaint();
@@ -972,8 +967,58 @@ impl eframe::App for Editor {
     }
 }
 
-/// Zoom per point of wheel scroll; one wheel notch (50 points) is about 1.16×.
+/// Zoom per point of unmodified wheel scroll.
 const WHEEL_ZOOM: f32 = 0.003;
+
+/// Only use this frame's events. egui's smoothed wheel delta can outlive the
+/// image that was under the pointer when the wheel moved.
+fn image_zoom_factor(input: &egui::InputState, options: egui::InputOptions) -> f32 {
+    if let Some(touch) = input.multi_touch() {
+        return touch.zoom_delta;
+    }
+
+    let mut wheel = 0.;
+    let mut modified_wheel = 0.;
+    let mut pinch = 1.;
+    for event in &input.events {
+        match *event {
+            egui::Event::MouseWheel {
+                unit,
+                delta,
+                phase: egui::TouchPhase::Move,
+                modifiers,
+            } => {
+                let points = match unit {
+                    egui::MouseWheelUnit::Point => 1.,
+                    egui::MouseWheelUnit::Line => options.line_scroll_speed,
+                    egui::MouseWheelUnit::Page => input.viewport_rect().height(),
+                };
+                if modifiers.matches_any(options.zoom_modifier) {
+                    modified_wheel += (delta.x + delta.y) * points;
+                } else {
+                    let horizontal = modifiers.matches_any(options.horizontal_scroll_modifier);
+                    let vertical = modifiers.matches_any(options.vertical_scroll_modifier);
+                    if !horizontal || vertical {
+                        wheel += if vertical && !horizontal {
+                            (delta.x + delta.y) * points
+                        } else {
+                            delta.y * points
+                        };
+                    }
+                }
+            }
+            egui::Event::Zoom(factor) => pinch *= factor,
+            _ => {}
+        }
+    }
+
+    let explicit_zoom = pinch * (modified_wheel * options.scroll_zoom_speed).exp();
+    if explicit_zoom != 1. {
+        explicit_zoom
+    } else {
+        (wheel * WHEEL_ZOOM).exp()
+    }
+}
 /// The closest zoom, relative to the image fitted in the window.
 const MAX_ZOOM: f32 = 32.;
 
@@ -1715,6 +1760,55 @@ mod width_field_tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn the_next_image_does_not_inherit_the_previous_images_wheel_input() {
+        let profile = tempfile::tempdir().unwrap();
+        let context = egui::Context::default();
+        let mut editor = gallery_editor(profile.path(), &context);
+        let wheel = || egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0., 3.),
+            phase: egui::TouchPhase::Move,
+            modifiers: Default::default(),
+        };
+        let render = |editor: &mut Editor, events| {
+            let time = context.input(|input| input.time) + 1. / 60.;
+            let _ = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1100., 760.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if let Some(direction) = editor.gallery_key_navigation(&context) {
+                        editor.navigate(&context, direction);
+                    }
+                    editor.canvas(ui, &context);
+                },
+            );
+        };
+
+        render(
+            &mut editor,
+            vec![egui::Event::PointerMoved(egui::pos2(550., 380.))],
+        );
+        render(&mut editor, vec![wheel()]);
+        assert!(editor.view.is_zoomed());
+        render(&mut editor, vec![key(egui::Key::ArrowRight)]);
+        assert_eq!(editor.gallery.as_ref().unwrap().position, 2);
+        assert_eq!(editor.view, View::default());
+        for _ in 0..10 {
+            render(&mut editor, vec![]);
+            assert_eq!(editor.view, View::default());
+        }
+
+        render(&mut editor, vec![wheel()]);
+        let line_speed = context.options(|options| options.input_options.line_scroll_speed);
+        let expected = (3. * line_speed * WHEEL_ZOOM).exp();
+        assert!((editor.view.zoom - expected).abs() < 1e-4);
     }
 
     #[test]
