@@ -320,6 +320,440 @@ impl Editor {
     }
 }
 
+/// Room on each side of a gallery image for the previous and next arrows.
+const GALLERY_GUTTER: f32 = 64.;
+
+#[derive(Default)]
+struct ToolbarActions {
+    copy: bool,
+    save: bool,
+    undo: bool,
+    redo: bool,
+    clear: bool,
+}
+
+const TOOLS: [(Tool, &str, &str, &str); 4] = [
+    (Tool::Pen, "✎", "paint.pen", "Pen"),
+    (Tool::Marker, "▰", "paint.marker", "Marker"),
+    (Tool::Arrow, "↗", "paint.arrow", "Arrow"),
+    (Tool::Rectangle, "□", "paint.rectangle", "Frame"),
+];
+
+const COLORS: [(u32, &str, &str); 8] = [
+    (0xef4444, "paint.red", "Red"),
+    (0xf97316, "paint.orange", "Orange"),
+    (0xfacc15, "paint.yellow", "Yellow"),
+    (0x22c55e, "paint.green", "Green"),
+    (0x38bdf8, "paint.blue", "Blue"),
+    (0xa78bfa, "paint.purple", "Purple"),
+    (0xffffff, "paint.white", "White"),
+    (0x151922, "paint.black", "Black"),
+];
+
+impl Editor {
+    /// Clipboard images: one compact row with drawing tools on the left and
+    /// Copy and Save on the right, so the image gets the height.
+    fn gallery_toolbar(&mut self, ui: &mut egui::Ui) -> ToolbarActions {
+        let mut actions = ToolbarActions::default();
+        egui::Panel::top("gallery-toolbar")
+            .frame(egui::Frame::new().fill(ui.visuals().panel_fill))
+            .show_separator_line(true)
+            .show_inside(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        // The drawing tools wrap into the room left of Copy
+                        // and Save (measured on the previous frame) instead of
+                        // running under them in a narrow window.
+                        let actions_id = ui.id().with("gallery-actions-width");
+                        let actions_width = ui
+                            .ctx()
+                            .data(|data| data.get_temp::<f32>(actions_id))
+                            .unwrap_or(260.);
+                        ui.horizontal_top(|ui| {
+                            let tools_width =
+                                (ui.available_width() - actions_width - 16.).max(160.);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(tools_width, 0.),
+                                egui::Layout::left_to_right(egui::Align::Center)
+                                    .with_main_wrap(true),
+                                |ui| self.gallery_tools(ui, &mut actions),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                                let width = ui
+                                    .horizontal(|ui| {
+                                        actions.copy = ui
+                                            .add(crate::appearance::primary_button(tr(
+                                                "capture.copy",
+                                                "Copy",
+                                            )))
+                                            .on_hover_text("Ctrl+C")
+                                            .clicked();
+                                        actions.save = ui
+                                            .button(tr("capture.save", "Save JPEG…"))
+                                            .on_hover_text("Ctrl+S")
+                                            .clicked();
+                                    })
+                                    .response
+                                    .rect
+                                    .width();
+                                ui.ctx()
+                                    .data_mut(|data| data.insert_temp(actions_id, width));
+                            });
+                        });
+                    });
+            });
+        actions
+    }
+
+    fn gallery_tools(&mut self, ui: &mut egui::Ui, actions: &mut ToolbarActions) {
+        ui.spacing_mut().item_spacing.x = 4.;
+        for (tool, symbol, key, fallback) in TOOLS {
+            ui.selectable_value(&mut self.tool, tool, egui::RichText::new(symbol).size(16.))
+                .on_hover_text(tr(key, fallback));
+        }
+        ui.separator();
+        for (rgb, key, fallback) in COLORS {
+            if color_dot(ui, rgb, self.color)
+                .on_hover_text(tr(key, fallback))
+                .clicked()
+            {
+                self.color = rgb_bytes(rgb);
+            }
+        }
+        ui.separator();
+        ui.add(
+            egui::DragValue::new(&mut self.width)
+                .range(1.0..=32.0)
+                .speed(0.2)
+                .fixed_decimals(0)
+                .suffix(" px"),
+        )
+        .on_hover_text(tr("paint.width", "Width"));
+        ui.separator();
+        actions.undo = ui
+            .add_enabled(self.index > 0, egui::Button::new("↶"))
+            .on_hover_text(format!("{} · Ctrl+Z", tr("paint.undo", "Undo")))
+            .clicked();
+        actions.redo = ui
+            .add_enabled(self.index + 1 < self.history.len(), egui::Button::new("↷"))
+            .on_hover_text(format!("{} · Ctrl+Y", tr("paint.redo", "Redo")))
+            .clicked();
+        actions.clear = ui
+            .add_enabled(!self.history[self.index].is_empty(), egui::Button::new("✖"))
+            .on_hover_text(tr("paint.clear", "Clear drawings"))
+            .clicked();
+    }
+
+    /// Clipboard images: caption or status on the left, position and size
+    /// on the right, in one thin row.
+    fn gallery_footer(&self, ui: &mut egui::Ui) {
+        let Some(gallery) = &self.gallery else {
+            return;
+        };
+        egui::Panel::bottom("gallery-footer")
+            .frame(egui::Frame::new().fill(ui.visuals().panel_fill))
+            .show_separator_line(true)
+            .show_inside(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(14, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let muted = ui.visuals().weak_text_color();
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} / {}  ·  {} × {} px",
+                                            gallery.position + 1,
+                                            gallery.ids.len(),
+                                            self.image.width(),
+                                            self.image.height(),
+                                        ))
+                                        .size(12.)
+                                        .color(muted),
+                                    )
+                                    .on_hover_text(tr(
+                                        "paint.keys",
+                                        "Ctrl+Z undo · Ctrl+Y redo · Esc close",
+                                    ));
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            if !self.status.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new(&self.status)
+                                                        .size(12.)
+                                                        .color(ui.visuals().selection.stroke.color),
+                                                );
+                                            } else if !self.caption.is_empty() {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(
+                                                            self.caption
+                                                                .lines()
+                                                                .next()
+                                                                .unwrap_or_default(),
+                                                        )
+                                                        .size(12.),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(&self.caption);
+                                            }
+                                        },
+                                    );
+                                },
+                            );
+                        });
+                    });
+            });
+    }
+
+    fn editor_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        copy_clicked: &mut bool,
+        save_clicked: &mut bool,
+        undo: &mut bool,
+        redo: &mut bool,
+        clear: &mut bool,
+    ) {
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(22, 12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(self.title).size(24.).strong());
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} × {} px · PNG / JPEG {}%",
+                                self.image.width(),
+                                self.image.height(),
+                                capture::JPEG_QUALITY,
+                            ))
+                            .size(12.),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        *save_clicked = ui
+                            .button(tr("capture.save", "Save JPEG…"))
+                            .on_hover_text("Ctrl+S")
+                            .clicked();
+                        *copy_clicked = ui
+                            .button(tr("capture.copy", "Copy"))
+                            .on_hover_text("Ctrl+C")
+                            .clicked();
+                    });
+                });
+                if !self.caption.is_empty() {
+                    ui.add(
+                        egui::Label::new(self.caption.lines().next().unwrap_or_default())
+                            .truncate(),
+                    )
+                    .on_hover_text(&self.caption);
+                }
+                ui.add_space(8.);
+                egui::Frame::new()
+                    .corner_radius(10)
+                    .fill(Color32::from_gray(128).gamma_multiply(0.10))
+                    .inner_margin(12_f32)
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for (tool, symbol, key, fallback) in TOOLS {
+                                ui.selectable_value(
+                                    &mut self.tool,
+                                    tool,
+                                    format!("{symbol}  {}", tr(key, fallback)),
+                                );
+                            }
+                            ui.separator();
+                            for (rgb, key, fallback) in COLORS {
+                                let color = crate::appearance::rgb(rgb);
+                                let selected = self.color == rgb_bytes(rgb);
+                                let outline = egui::Stroke::new(
+                                    if selected { 3_f32 } else { 1_f32 },
+                                    if selected {
+                                        crate::appearance::rgb(0x3b82f6)
+                                    } else {
+                                        Color32::GRAY
+                                    },
+                                );
+                                let button = egui::Button::new("")
+                                    .fill(color)
+                                    .stroke(outline)
+                                    .min_size(egui::Vec2::splat(28.));
+                                if ui.add(button).on_hover_text(tr(key, fallback)).clicked() {
+                                    self.color = rgb_bytes(rgb);
+                                }
+                            }
+                            ui.end_row();
+                            ui.label(tr("paint.width", "Width"));
+                            ui.add(
+                                egui::Slider::new(&mut self.width, 1.0..=32.0)
+                                    .step_by(1.)
+                                    .suffix(" px"),
+                            );
+                            *undo = ui
+                                .add_enabled(self.index > 0, egui::Button::new("↶"))
+                                .on_hover_text(tr("paint.undo", "Undo"))
+                                .clicked();
+                            *redo = ui
+                                .add_enabled(
+                                    self.index + 1 < self.history.len(),
+                                    egui::Button::new("↷"),
+                                )
+                                .on_hover_text(tr("paint.redo", "Redo"))
+                                .clicked();
+                            *clear = ui
+                                .add_enabled(
+                                    !self.history[self.index].is_empty(),
+                                    egui::Button::new(tr("paint.clear", "Clear drawings")),
+                                )
+                                .clicked();
+                        });
+                    });
+            });
+    }
+
+    /// The screenshot editor's footer: status, new capture buttons and keys.
+    fn editor_footer(&self, ui: &mut egui::Ui) -> Option<CaptureShape> {
+        let mut retake = None;
+        egui::Panel::bottom("paint-footer")
+            .show_separator_line(false)
+            .show_inside(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(22, 10))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(&self.status).size(12.));
+                        ui.horizontal(|ui| {
+                            for (shape, label) in [
+                                (
+                                    CaptureShape::Rectangle,
+                                    tr("capture.rectangle", "Rectangle"),
+                                ),
+                                (CaptureShape::Free, tr("capture.freehand", "Freehand")),
+                            ] {
+                                if ui
+                                    .button(label)
+                                    .on_hover_text(tr("paint.retake", "New capture"))
+                                    .clicked()
+                                {
+                                    retake = Some(shape);
+                                }
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(tr(
+                                            "paint.keys",
+                                            "Ctrl+Z undo · Ctrl+Y redo · Esc close",
+                                        ))
+                                        .size(11.),
+                                    );
+                                },
+                            );
+                        });
+                    });
+            });
+        retake
+    }
+}
+
+fn rgb_bytes(rgb: u32) -> [u8; 3] {
+    let color = crate::appearance::rgb(rgb);
+    [color.r(), color.g(), color.b()]
+}
+
+/// A round colour swatch; the chosen colour gets an accent ring.
+fn color_dot(ui: &mut egui::Ui, rgb: u32, chosen: [u8; 3]) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(22.), egui::Sense::click());
+    let selected = chosen == rgb_bytes(rgb);
+    let painter = ui.painter();
+    let center = rect.center();
+    if selected {
+        painter.circle_stroke(
+            center,
+            10.,
+            egui::Stroke::new(2_f32, ui.visuals().selection.stroke.color),
+        );
+    }
+    painter.circle(
+        center,
+        if selected { 6.5 } else { 8. },
+        crate::appearance::rgb(rgb),
+        egui::Stroke::new(
+            1_f32,
+            if response.hovered() {
+                ui.visuals().strong_text_color()
+            } else {
+                Color32::from_gray(120)
+            },
+        ),
+    );
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+/// A large round previous/next button beside a gallery image. Returns
+/// whether it was clicked.
+fn gallery_arrow(
+    ui: &mut egui::Ui,
+    center: Pos2,
+    forward: bool,
+    enabled: bool,
+    label: &str,
+) -> bool {
+    let rect = Rect::from_center_size(center, egui::Vec2::splat(44.));
+    let response = ui.interact(
+        rect,
+        ui.id().with(("gallery-arrow", forward)),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    let hovered = enabled && response.hovered();
+    let painter = ui.painter();
+    painter.circle_filled(
+        center,
+        22.,
+        Color32::from_white_alpha(if hovered {
+            46
+        } else if enabled {
+            24
+        } else {
+            8
+        }),
+    );
+    let ink = Color32::from_white_alpha(if hovered {
+        255
+    } else if enabled {
+        210
+    } else {
+        60
+    });
+    let side = if forward { -1. } else { 1. };
+    painter.add(egui::Shape::line(
+        vec![
+            center + egui::vec2(5. * side, -10.),
+            center + egui::vec2(-5. * side, 0.),
+            center + egui::vec2(5. * side, 10.),
+        ],
+        egui::Stroke::new(3_f32, ink),
+    ));
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.on_hover_text(label).clicked()
+}
+
 impl eframe::App for Editor {
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         visuals.panel_fill.to_normalized_gamma_f32()
@@ -361,196 +795,25 @@ impl eframe::App for Editor {
         let mut clear = false;
         let mut retake = None;
         let browsing_history = self.gallery.is_some();
-        let top_margin = if browsing_history { 6 } else { 12 };
-        egui::Frame::new()
-            .inner_margin(egui::Margin::symmetric(22, top_margin))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        let title_size = if browsing_history { 18. } else { 24. };
-                        ui.label(egui::RichText::new(self.title).size(title_size).strong());
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} × {} px · PNG / JPEG {}%",
-                                self.image.width(),
-                                self.image.height(),
-                                capture::JPEG_QUALITY,
-                            ))
-                            .size(12.),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        save_clicked = ui
-                            .button(tr("capture.save", "Save JPEG…"))
-                            .on_hover_text("Ctrl+S")
-                            .clicked();
-                        copy_clicked = ui
-                            .button(tr("capture.copy", "Copy"))
-                            .on_hover_text("Ctrl+C")
-                            .clicked();
-                        if let Some(gallery) = &self.gallery {
-                            ui.separator();
-                            if ui
-                                .add_enabled(
-                                    gallery.position + 1 < gallery.ids.len(),
-                                    egui::Button::new("→"),
-                                )
-                                .on_hover_text(tr("rust.clipboardImages.next", "Next image"))
-                                .clicked()
-                            {
-                                navigate = Some(1);
-                            }
-                            ui.label(format!("{} / {}", gallery.position + 1, gallery.ids.len()));
-                            if ui
-                                .add_enabled(gallery.position > 0, egui::Button::new("←"))
-                                .on_hover_text(tr(
-                                    "rust.clipboardImages.previous",
-                                    "Previous image",
-                                ))
-                                .clicked()
-                            {
-                                navigate = Some(-1);
-                            }
-                        }
-                    });
-                });
-                if !self.caption.is_empty() {
-                    ui.add(
-                        egui::Label::new(self.caption.lines().next().unwrap_or_default())
-                            .truncate(),
-                    )
-                    .on_hover_text(&self.caption);
-                }
-                ui.add_space(if browsing_history { 4. } else { 8. });
-                egui::Frame::new()
-                    .corner_radius(10)
-                    .fill(Color32::from_gray(128).gamma_multiply(0.10))
-                    .inner_margin(if browsing_history { 6_f32 } else { 12_f32 })
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            for (tool, symbol, name) in [
-                                (Tool::Pen, "✎", tr("paint.pen", "Pen")),
-                                (Tool::Marker, "▰", tr("paint.marker", "Marker")),
-                                (Tool::Arrow, "↗", tr("paint.arrow", "Arrow")),
-                                (Tool::Rectangle, "□", tr("paint.rectangle", "Frame")),
-                            ] {
-                                ui.selectable_value(
-                                    &mut self.tool,
-                                    tool,
-                                    format!("{symbol}  {name}"),
-                                );
-                            }
-                            ui.separator();
-                            for (rgb, name) in [
-                                (0xef4444, tr("paint.red", "Red")),
-                                (0xf97316, tr("paint.orange", "Orange")),
-                                (0xfacc15, tr("paint.yellow", "Yellow")),
-                                (0x22c55e, tr("paint.green", "Green")),
-                                (0x38bdf8, tr("paint.blue", "Blue")),
-                                (0xa78bfa, tr("paint.purple", "Purple")),
-                                (0xffffff, tr("paint.white", "White")),
-                                (0x151922, tr("paint.black", "Black")),
-                            ] {
-                                let color = crate::appearance::rgb(rgb);
-                                let selected = self.color == [color.r(), color.g(), color.b()];
-                                let outline = egui::Stroke::new(
-                                    if selected { 3_f32 } else { 1_f32 },
-                                    if selected {
-                                        crate::appearance::rgb(0x3b82f6)
-                                    } else {
-                                        Color32::GRAY
-                                    },
-                                );
-                                let size = if browsing_history { 20. } else { 28. };
-                                let button = egui::Button::new("")
-                                    .fill(color)
-                                    .stroke(outline)
-                                    .min_size(egui::Vec2::splat(size));
-                                if ui.add(button).on_hover_text(name).clicked() {
-                                    self.color = [color.r(), color.g(), color.b()];
-                                }
-                            }
-                            if browsing_history {
-                                ui.separator();
-                            } else {
-                                ui.end_row();
-                            }
-                            ui.label(tr("paint.width", "Width"));
-                            if browsing_history {
-                                ui.spacing_mut().slider_width = 65.;
-                            }
-                            ui.add(
-                                egui::Slider::new(&mut self.width, 1.0..=32.0)
-                                    .step_by(1.)
-                                    .suffix(" px"),
-                            );
-                            undo = ui
-                                .add_enabled(self.index > 0, egui::Button::new("↶"))
-                                .on_hover_text(tr("paint.undo", "Undo"))
-                                .clicked();
-                            redo = ui
-                                .add_enabled(
-                                    self.index + 1 < self.history.len(),
-                                    egui::Button::new("↷"),
-                                )
-                                .on_hover_text(tr("paint.redo", "Redo"))
-                                .clicked();
-                            clear = ui
-                                .add_enabled(
-                                    !self.history[self.index].is_empty(),
-                                    egui::Button::new(tr("paint.clear", "Clear drawings")),
-                                )
-                                .clicked();
-                        });
-                    });
-            });
-        egui::Panel::bottom("paint-footer")
-            .show_separator_line(false)
-            .show_inside(ui, |ui| {
-                egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(
-                        22,
-                        if browsing_history { 4 } else { 10 },
-                    ))
-                    .show(ui, |ui| {
-                        if !browsing_history {
-                            ui.label(egui::RichText::new(&self.status).size(12.));
-                        }
-                        ui.horizontal(|ui| {
-                            if browsing_history && !self.status.is_empty() {
-                                ui.label(egui::RichText::new(&self.status).size(12.));
-                            }
-                            for (shape, label) in [
-                                (
-                                    CaptureShape::Rectangle,
-                                    tr("capture.rectangle", "Rectangle"),
-                                ),
-                                (CaptureShape::Free, tr("capture.freehand", "Freehand")),
-                            ] {
-                                if self.gallery.is_none()
-                                    && ui
-                                        .button(label)
-                                        .on_hover_text(tr("paint.retake", "New capture"))
-                                        .clicked()
-                                {
-                                    retake = Some(shape);
-                                }
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new(tr(
-                                            "paint.keys",
-                                            "Ctrl+Z undo · Ctrl+Y redo · Esc close",
-                                        ))
-                                        .size(11.),
-                                    );
-                                },
-                            );
-                        });
-                    });
-            });
+        if browsing_history {
+            let actions = self.gallery_toolbar(ui);
+            copy_clicked = actions.copy;
+            save_clicked = actions.save;
+            undo = actions.undo;
+            redo = actions.redo;
+            clear = actions.clear;
+            self.gallery_footer(ui);
+        } else {
+            self.editor_header(
+                ui,
+                &mut copy_clicked,
+                &mut save_clicked,
+                &mut undo,
+                &mut redo,
+                &mut clear,
+            );
+            retake = self.editor_footer(ui);
+        }
         if self.draft.is_none() {
             let shift_redo = key(Modifiers::CTRL | Modifiers::SHIFT, Key::Z);
             if (redo || shift_redo || ctrl(Key::Y)) && self.index + 1 < self.history.len() {
@@ -590,10 +853,22 @@ impl eframe::App for Editor {
             self.navigate(&context, direction);
             context.request_repaint();
         }
-        let backdrop = ui.available_rect_before_wrap().shrink2(egui::vec2(22., 0.));
-        ui.painter()
-            .rect_filled(backdrop, 10, crate::appearance::rgb(0x181d27));
-        let rect = fit(backdrop.shrink(20.), &self.image);
+        let backdrop = if browsing_history {
+            ui.available_rect_before_wrap()
+        } else {
+            ui.available_rect_before_wrap().shrink2(egui::vec2(22., 0.))
+        };
+        ui.painter().rect_filled(
+            backdrop,
+            if browsing_history { 0 } else { 10 },
+            crate::appearance::rgb(0x181d27),
+        );
+        let image_area = if browsing_history {
+            backdrop.shrink2(egui::vec2(GALLERY_GUTTER, 12.))
+        } else {
+            backdrop.shrink(20.)
+        };
+        let rect = fit(image_area, &self.image);
         let painter = ui.painter_at(rect);
         paint_image(&painter, &self.texture, rect);
         let response = ui.interact(
@@ -649,6 +924,30 @@ impl eframe::App for Editor {
                         .collect(),
                     style,
                 ));
+            }
+        }
+        if let Some(gallery) = &self.gallery
+            && self.draft.is_none()
+        {
+            let (position, count) = (gallery.position, gallery.ids.len());
+            let y = backdrop.center().y;
+            let previous = gallery_arrow(
+                ui,
+                egui::pos2(backdrop.left() + GALLERY_GUTTER / 2., y),
+                false,
+                position > 0,
+                tr("rust.clipboardImages.previous", "Previous image"),
+            );
+            let next = gallery_arrow(
+                ui,
+                egui::pos2(backdrop.right() - GALLERY_GUTTER / 2., y),
+                true,
+                position + 1 < count,
+                tr("rust.clipboardImages.next", "Next image"),
+            );
+            if let Some(direction) = previous.then_some(-1).or(next.then_some(1)) {
+                self.navigate(&context, direction);
+                context.request_repaint();
             }
         }
     }
@@ -844,6 +1143,62 @@ mod tests {
         assert_eq!(
             serde_json::to_value(original).unwrap(),
             serde_json::to_value(first).unwrap()
+        );
+    }
+}
+
+#[cfg(test)]
+mod gallery_arrow_tests {
+    use super::*;
+
+    /// Clicks at `point` and reports what the arrow returned on release.
+    fn click(enabled: bool, point: Pos2) -> bool {
+        let context = egui::Context::default();
+        let center = egui::pos2(50., 200.);
+        let mut clicked = false;
+        for events in [
+            vec![egui::Event::PointerMoved(point)],
+            vec![egui::Event::PointerButton {
+                pos: point,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+            vec![egui::Event::PointerButton {
+                pos: point,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        ] {
+            let _ = context.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| clicked |= gallery_arrow(ui, center, true, enabled, "Next image"),
+            );
+        }
+        clicked
+    }
+
+    #[test]
+    fn gallery_arrows_respond_to_clicks_only_when_there_is_an_image_that_way() {
+        assert!(
+            click(true, egui::pos2(50., 200.)),
+            "a click on the arrow moves"
+        );
+        assert!(
+            click(true, egui::pos2(68., 216.)),
+            "the whole round target counts"
+        );
+        assert!(
+            !click(true, egui::pos2(120., 200.)),
+            "a click beside it does not"
+        );
+        assert!(
+            !click(false, egui::pos2(50., 200.)),
+            "a dimmed arrow does nothing"
         );
     }
 }
