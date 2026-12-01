@@ -330,6 +330,9 @@ struct ToolbarActions {
     undo: bool,
     redo: bool,
     clear: bool,
+    /// Where the line width field is, for tests that type into it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    width_field: Option<Rect>,
 }
 
 const TOOLS: [(Tool, &str, &str, &str); 4] = [
@@ -351,6 +354,27 @@ const COLORS: [(u32, &str, &str); 8] = [
 ];
 
 impl Editor {
+    /// Left/Right browse the gallery, except while a text field (the line
+    /// width being typed) has focus: there they move the text cursor.
+    fn gallery_key_navigation(&self, context: &egui::Context) -> Option<isize> {
+        use egui::{Key, Modifiers};
+        if self.gallery.is_none() || self.draft.is_some() || context.text_edit_focused() {
+            return None;
+        }
+        let key = |key| {
+            context.input_mut(|input| {
+                crate::appearance::consume_shortcut_key(input, Modifiers::NONE, key)
+            })
+        };
+        if key(Key::ArrowLeft) {
+            Some(-1)
+        } else if key(Key::ArrowRight) {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
     /// Clipboard images: one compact row with drawing tools on the left and
     /// Copy and Save on the right, so the image gets the height.
     fn gallery_toolbar(&mut self, ui: &mut egui::Ui) -> ToolbarActions {
@@ -422,14 +446,17 @@ impl Editor {
             }
         }
         ui.separator();
-        ui.add(
-            egui::DragValue::new(&mut self.width)
-                .range(1.0..=32.0)
-                .speed(0.2)
-                .fixed_decimals(0)
-                .suffix(" px"),
-        )
-        .on_hover_text(tr("paint.width", "Width"));
+        actions.width_field = ui
+            .add(
+                egui::DragValue::new(&mut self.width)
+                    .range(1.0..=32.0)
+                    .speed(0.2)
+                    .fixed_decimals(0)
+                    .suffix(" px"),
+            )
+            .on_hover_text(tr("paint.width", "Width"))
+            .rect
+            .into();
         ui.separator();
         actions.undo = ui
             .add_enabled(self.index > 0, egui::Button::new("↶"))
@@ -780,14 +807,7 @@ impl eframe::App for Editor {
             }
             return;
         }
-        let mut navigate = None;
-        if self.gallery.is_some() && self.draft.is_none() {
-            if key(Modifiers::NONE, Key::ArrowLeft) {
-                navigate = Some(-1);
-            } else if key(Modifiers::NONE, Key::ArrowRight) {
-                navigate = Some(1);
-            }
-        }
+        let navigate = self.gallery_key_navigation(&context);
         let mut copy_clicked = false;
         let mut save_clicked = false;
         let mut undo = false;
@@ -1200,5 +1220,168 @@ mod gallery_arrow_tests {
             !click(false, egui::pos2(50., 200.)),
             "a dimmed arrow does nothing"
         );
+    }
+}
+
+#[cfg(test)]
+mod width_field_tests {
+    use super::*;
+    use crate::windows::history::Limits;
+
+    fn gallery_editor(profile: &Path, context: &egui::Context) -> Editor {
+        let mut writer = History::open(profile).unwrap();
+        let limits = Limits::from_config(&crate::config::Config::default());
+        for color in [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]] {
+            let mut png = io::Cursor::new(Vec::new());
+            RgbaImage::from_pixel(2, 2, image::Rgba(color))
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            let clip = serde_json::from_value::<clipio::Clip>(serde_json::json!({
+                "kind": "Image",
+                "formats": [["Png", png.into_inner()]]
+            }))
+            .unwrap();
+            writer.store(&clip, limits).unwrap();
+        }
+        let store = History::open(profile).unwrap();
+        let ids = store.image_ids().unwrap();
+        let (image, original) = load_history_image(&store, ids[1]).unwrap();
+        Editor {
+            profile: profile.to_owned(),
+            for_save: false,
+            gallery: Some(Gallery {
+                store,
+                ids,
+                position: 1,
+                original,
+                annotations: HashMap::new(),
+                origin: None,
+            }),
+            title: "",
+            texture: texture(context, &image, "test"),
+            image,
+            caption: String::new(),
+            history: vec![vec![]],
+            index: 0,
+            draft: None,
+            tool: Tool::Pen,
+            width: 5.,
+            color: [255, 0, 0],
+            status: String::new(),
+        }
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }
+    }
+
+    fn click(point: Pos2) -> Vec<Vec<egui::Event>> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        vec![
+            vec![egui::Event::PointerMoved(point)],
+            vec![button(true)],
+            vec![button(false)],
+        ]
+    }
+
+    /// One frame as the window runs it: keys first, then the toolbar.
+    fn frame(
+        editor: &mut Editor,
+        context: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Option<isize> {
+        let mut navigate = None;
+        let _ = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1100., 760.))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                navigate = editor.gallery_key_navigation(ui.ctx());
+                editor.gallery_toolbar(ui);
+            },
+        );
+        if let Some(direction) = navigate {
+            editor.navigate(context, direction);
+        }
+        navigate
+    }
+
+    fn width_field(editor: &mut Editor, context: &egui::Context) -> Rect {
+        let mut field = None;
+        let _ = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1100., 760.))),
+                ..Default::default()
+            },
+            |ui| field = editor.gallery_toolbar(ui).width_field,
+        );
+        field.expect("the toolbar shows the width field")
+    }
+
+    #[test]
+    fn arrow_keys_edit_the_width_field_instead_of_switching_images() {
+        let profile = tempfile::tempdir().unwrap();
+        let context = egui::Context::default();
+        let mut editor = gallery_editor(profile.path(), &context);
+        let position = |editor: &Editor| editor.gallery.as_ref().unwrap().position;
+
+        // Without a field in focus, the arrows browse.
+        assert_eq!(
+            frame(&mut editor, &context, vec![key(egui::Key::ArrowRight)]),
+            Some(1)
+        );
+        assert_eq!(position(&editor), 2);
+        assert_eq!(
+            frame(&mut editor, &context, vec![key(egui::Key::ArrowLeft)]),
+            Some(-1)
+        );
+        assert_eq!(position(&editor), 1);
+
+        // Click the width field to type into it.
+        let field = width_field(&mut editor, &context);
+        for events in click(field.center()) {
+            frame(&mut editor, &context, events);
+        }
+        frame(&mut editor, &context, vec![]);
+        assert!(
+            context.text_edit_focused(),
+            "the click starts typing a width"
+        );
+
+        for arrow in [
+            egui::Key::ArrowLeft,
+            egui::Key::ArrowRight,
+            egui::Key::ArrowLeft,
+        ] {
+            assert_eq!(frame(&mut editor, &context, vec![key(arrow)]), None);
+            assert_eq!(position(&editor), 1, "the image stays while typing");
+            assert!(
+                context.text_edit_focused(),
+                "the field keeps the arrow keys"
+            );
+        }
+
+        // Enter finishes typing; the arrows browse again.
+        frame(&mut editor, &context, vec![key(egui::Key::Enter)]);
+        frame(&mut editor, &context, vec![]);
+        assert!(!context.text_edit_focused());
+        assert_eq!(
+            frame(&mut editor, &context, vec![key(egui::Key::ArrowLeft)]),
+            Some(-1)
+        );
+        assert_eq!(position(&editor), 0);
     }
 }
