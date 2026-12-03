@@ -2711,6 +2711,114 @@ pub fn mark_screenshot_editor(window: usize) {
 /// going to the previous window; attaching to its input thread lifts that.
 /// Returns whether `window` is now the foreground window.
 #[cfg(feature = "gui")]
+static ESCAPE_PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "gui")]
+static ESCAPE_REPAINT: std::sync::Mutex<Option<eframe::egui::Context>> =
+    std::sync::Mutex::new(None);
+
+/// Notes every Esc press system-wide while a popup has no keyboard focus.
+/// The key still reaches the focused application; only the press is seen,
+/// so even a tap shorter than a frame closes the popup.
+#[cfg(feature = "gui")]
+pub(crate) struct EscapeWatch {
+    thread_id: u32,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(feature = "gui")]
+impl EscapeWatch {
+    pub(crate) fn start(context: &eframe::egui::Context) -> io::Result<Self> {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, SetWindowsHookExW,
+            UnhookWindowsHookEx, WH_KEYBOARD_LL,
+        };
+        ESCAPE_PRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut repaint) = ESCAPE_REPAINT.lock() {
+            *repaint = Some(context.clone());
+        }
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name("typlo-history-escape".into())
+            .spawn(move || unsafe {
+                let mut message: MSG = std::mem::zeroed();
+                PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+                let hook = SetWindowsHookExW(
+                    WH_KEYBOARD_LL,
+                    Some(escape_hook),
+                    GetModuleHandleW(std::ptr::null()),
+                    0,
+                );
+                if hook.is_null() {
+                    let _ = send.send(Err(io::Error::last_os_error()));
+                    return;
+                }
+                if send.send(Ok(GetCurrentThreadId())).is_ok() {
+                    while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+                        DispatchMessageW(&message);
+                    }
+                }
+                UnhookWindowsHookEx(hook);
+            })?;
+        match receive
+            .recv()
+            .map_err(io::Error::other)
+            .and_then(|result| result)
+        {
+            Ok(thread_id) => Ok(Self {
+                thread_id,
+                thread: Some(thread),
+            }),
+            Err(error) => {
+                let _ = thread.join();
+                Err(error)
+            }
+        }
+    }
+
+    /// Whether Esc was pressed since the watch started.
+    pub(crate) fn pressed(&self) -> bool {
+        ESCAPE_PRESSED.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(feature = "gui")]
+impl Drop for EscapeWatch {
+    fn drop(&mut self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+        unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Ok(mut repaint) = ESCAPE_REPAINT.lock() {
+            *repaint = None;
+        }
+    }
+}
+
+#[cfg(feature = "gui")]
+unsafe extern "system" fn escape_hook(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, HC_ACTION, KBDLLHOOKSTRUCT, WM_KEYDOWN, WM_SYSKEYDOWN,
+    };
+    if code == HC_ACTION as i32
+        && data != 0
+        && matches!(message as u32, WM_KEYDOWN | WM_SYSKEYDOWN)
+        && unsafe { &*(data as *const KBDLLHOOKSTRUCT) }.vkCode == u32::from(VK_ESCAPE)
+    {
+        ESCAPE_PRESSED.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(repaint) = ESCAPE_REPAINT.lock()
+            && let Some(context) = repaint.as_ref()
+        {
+            context.request_repaint();
+        }
+    }
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, message, data) }
+}
+
+#[cfg(feature = "gui")]
 pub(crate) fn activate_popup(window: HWND) -> bool {
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows_sys::Win32::UI::WindowsAndMessaging::BringWindowToTop;
@@ -3657,5 +3765,45 @@ pub fn native_test_editor(mode: &str) -> io::Result<()> {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(all(test, feature = "gui"))]
+mod escape_watch_tests {
+    use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HC_ACTION, KBDLLHOOKSTRUCT, WM_KEYDOWN, WM_KEYUP,
+    };
+
+    fn key(vk: u16, message: u32) {
+        let data = KBDLLHOOKSTRUCT {
+            vkCode: u32::from(vk),
+            scanCode: 0,
+            flags: 0,
+            time: 0,
+            dwExtraInfo: 0,
+        };
+        unsafe {
+            escape_hook(
+                HC_ACTION as i32,
+                message as WPARAM,
+                &data as *const _ as LPARAM,
+            )
+        };
+    }
+
+    #[test]
+    fn a_single_escape_keydown_is_remembered_until_reset() {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_ESCAPE};
+        ESCAPE_PRESSED.store(false, Ordering::SeqCst);
+        key(VK_A, WM_KEYDOWN);
+        key(VK_ESCAPE, WM_KEYUP);
+        assert!(!ESCAPE_PRESSED.load(Ordering::SeqCst));
+        // A tap shorter than a frame: down and up before anyone looks.
+        key(VK_ESCAPE, WM_KEYDOWN);
+        key(VK_ESCAPE, WM_KEYUP);
+        assert!(ESCAPE_PRESSED.load(Ordering::SeqCst));
+        ESCAPE_PRESSED.store(false, Ordering::SeqCst);
     }
 }

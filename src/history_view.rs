@@ -144,6 +144,7 @@ pub fn run(
                 focus_seen: false,
                 activated: false,
                 escape_down: false,
+                escape_watch: None,
                 focus_search: true,
                 closing: false,
                 scroll_selected: false,
@@ -203,6 +204,8 @@ struct Window {
     activated: bool,
     /// Esc was down at the last check made while the window had no focus.
     escape_down: bool,
+    /// Sees Esc system-wide while the popup has never had focus.
+    escape_watch: Option<windows::EscapeWatch>,
     focus_search: bool,
     closing: bool,
     scroll_selected: bool,
@@ -552,18 +555,31 @@ impl eframe::App for Window {
                     "WARN",
                     format_args!("Clipboard history opened without keyboard focus"),
                 );
+                match windows::EscapeWatch::start(root.ctx()) {
+                    Ok(watch) => self.escape_watch = Some(watch),
+                    Err(error) => crate::runtime_log::write(
+                        "WARN",
+                        format_args!("Esc watch for clipboard history failed: {error}"),
+                    ),
+                }
             }
         }
         if focused {
             self.focus_seen = true;
+            self.escape_watch = None;
         } else if !self.focus_seen {
-            // Without focus egui gets no keys, so Esc is read directly until
-            // the window has been focused once.
-            let down = unsafe {
-                windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(
-                    windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE,
-                ))
-            } < 0;
+            // Without focus egui gets no keys, so Esc is seen by a keyboard
+            // hook (every press, however short) or, if the hook could not be
+            // installed, by polling until the window has been focused once.
+            let down = self
+                .escape_watch
+                .as_ref()
+                .is_some_and(windows::EscapeWatch::pressed)
+                || unsafe {
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE,
+                    ))
+                } < 0;
             let pressed = down && !self.escape_down;
             self.escape_down = down;
             if pressed {

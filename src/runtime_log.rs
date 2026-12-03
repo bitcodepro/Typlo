@@ -290,6 +290,22 @@ mod crash {
 /// recent history. Timestamps become readable UTC times.
 pub fn recent(profile: &Path, max_lines: usize, problems_only: bool) -> io::Result<String> {
     let directory = profile.join("logs");
+    // Writers rotate under this lock, so holding it shared keeps both files
+    // from one moment: no line moves between them while they are read.
+    let _lock = match OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(directory.join("typlo.lock"))
+    {
+        Ok(lock) => {
+            lock.lock_shared()?;
+            Some(lock)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
     let mut text = String::new();
     for name in ["typlo.previous.log", "typlo.log"] {
         match fs::read(directory.join(name)) {
