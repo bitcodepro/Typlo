@@ -2706,6 +2706,37 @@ pub fn mark_screenshot_editor(window: usize) {
     mark_window(window, SCREENSHOT_EDITOR);
 }
 
+/// Brings a popup that Typlo just opened to the foreground. Windows can
+/// refuse a new process the foreground, which leaves keys (Esc included)
+/// going to the previous window; attaching to its input thread lifts that.
+/// Returns whether `window` is now the foreground window.
+#[cfg(feature = "gui")]
+pub(crate) fn activate_popup(window: HWND) -> bool {
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::BringWindowToTop;
+    unsafe {
+        if GetForegroundWindow() == window {
+            return true;
+        }
+        if SetForegroundWindow(window) != 0 && GetForegroundWindow() == window {
+            return true;
+        }
+        let foreground = GetForegroundWindow();
+        let thread = GetCurrentThreadId();
+        let other = GetWindowThreadProcessId(foreground, std::ptr::null_mut());
+        if foreground.is_null() || other == 0 || other == thread {
+            return false;
+        }
+        if AttachThreadInput(thread, other, 1) == 0 {
+            return false;
+        }
+        BringWindowToTop(window);
+        SetForegroundWindow(window);
+        AttachThreadInput(thread, other, 0);
+        GetForegroundWindow() == window
+    }
+}
+
 #[cfg(feature = "gui")]
 pub(crate) fn mark_clipboard_images(window: usize) {
     mark_window(window, CLIPBOARD_IMAGES);
