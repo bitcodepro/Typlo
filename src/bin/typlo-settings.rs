@@ -220,6 +220,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     workspace.ready_signal = ready_signal;
     if let Some(tab) = probe_tab {
         workspace.tab = tab;
+        if tab == SettingsTab::Log {
+            workspace.refresh_log();
+        }
     }
     let size = page.size();
     let size = [probe_width.unwrap_or(size[0]), size[1]];
@@ -283,6 +286,7 @@ enum SettingsTab {
     Backup,
     #[cfg(windows)]
     Diagnostics,
+    Log,
 }
 
 impl SettingsTab {
@@ -301,6 +305,7 @@ impl SettingsTab {
         Self::Backup,
         #[cfg(windows)]
         Self::Diagnostics,
+        Self::Log,
     ];
 
     fn label(self) -> &'static str {
@@ -319,6 +324,7 @@ impl SettingsTab {
             Self::Backup => tr("rust.tabs.backup", "Backup"),
             #[cfg(windows)]
             Self::Diagnostics => tr("rust.tabs.diagnostics", "Diagnostics"),
+            Self::Log => tr("rust.tabs.log", "Log"),
         }
     }
 
@@ -338,6 +344,7 @@ impl SettingsTab {
             Self::Backup => "\u{1F4BE}",
             #[cfg(windows)]
             Self::Diagnostics => "\u{1F527}",
+            Self::Log => "\u{1F4C4}",
         }
     }
 
@@ -349,7 +356,7 @@ impl SettingsTab {
             Self::Clipboard | Self::Snippets => NavGroup::Clipboard,
             #[cfg(windows)]
             Self::Computers | Self::Capture => NavGroup::Clipboard,
-            Self::Backup => NavGroup::Data,
+            Self::Backup | Self::Log => NavGroup::Data,
             #[cfg(windows)]
             Self::Diagnostics => NavGroup::Data,
         }
@@ -403,6 +410,10 @@ impl SettingsTab {
             Self::Diagnostics => tr(
                 "rust.nav.diagnosticsHint",
                 "Checks and logs that help find out why something does not work.",
+            ),
+            Self::Log => tr(
+                "rust.nav.logHint",
+                "Errors and events Typlo recorded. Copy them to report a problem.",
             ),
         }
     }
@@ -468,6 +479,9 @@ struct Workspace {
     clear_history: bool,
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     history_status: HistoryStatus,
+    /// The Log page: lines as last read, and whether only problems show.
+    log_text: String,
+    log_problems_only: bool,
     #[cfg(windows)]
     lan_clipboard: typlo_rust::lan_clipboard_view::Settings,
     #[cfg(windows)]
@@ -660,6 +674,8 @@ impl Workspace {
             clear_history: false,
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             history_status: HistoryStatus::default(),
+            log_text: String::new(),
+            log_problems_only: false,
             #[cfg(windows)]
             lan_clipboard,
             #[cfg(windows)]
@@ -827,6 +843,9 @@ impl Workspace {
         if self.tab == SettingsTab::Diagnostics && self.tab != previous {
             self.refresh_diagnostics(false);
         }
+        if self.tab == SettingsTab::Log && self.tab != previous {
+            self.refresh_log();
+        }
         if self.tab != previous {
             ui.ctx().request_repaint();
         }
@@ -891,7 +910,74 @@ impl Workspace {
             }
             #[cfg(windows)]
             SettingsTab::Diagnostics => self.diagnostics_content(ui),
+            SettingsTab::Log => self.log_content(ui),
         }
+    }
+
+    fn refresh_log(&mut self) {
+        match typlo_rust::runtime_log::recent(&self.profile, 500, self.log_problems_only) {
+            Ok(text) => self.log_text = text,
+            Err(error) => self.status = error.to_string(),
+        }
+    }
+
+    fn log_content(&mut self, ui: &mut Ui) {
+        hint(
+            ui,
+            tr(
+                "rust.log.privacy",
+                "The log never contains typed text or clipboard contents. Times are in UTC.",
+            ),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .checkbox(
+                    &mut self.log_problems_only,
+                    tr("rust.log.problemsOnly", "Only errors and warnings"),
+                )
+                .changed()
+                | ui.button(tr("rust.log.refresh", "Refresh")).clicked()
+            {
+                self.refresh_log();
+            }
+            if ui
+                .add_enabled(
+                    !self.log_text.is_empty(),
+                    egui::Button::new(tr("rust.log.copy", "Copy log")),
+                )
+                .clicked()
+            {
+                ui.ctx().copy_text(self.log_text.clone());
+                self.status = tr("rust.log.copied", "Log copied to the clipboard.").to_owned();
+            }
+            #[cfg(windows)]
+            if ui
+                .button(tr("rust.logs.open", "Open diagnostic logs"))
+                .clicked()
+                && let Err(error) = open_diagnostic_logs(&self.profile)
+            {
+                self.status = error.to_string();
+            }
+        });
+        ui.add_space(8.);
+        if self.log_text.is_empty() {
+            hint(ui, tr("rust.log.empty", "Nothing recorded yet."));
+            return;
+        }
+        // Newest lines are at the bottom, where the view starts.
+        egui::ScrollArea::both()
+            .id_salt("runtime-log")
+            .max_height(ui.available_height().max(160.))
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                let mut text = self.log_text.as_str();
+                ui.add(
+                    egui::TextEdit::multiline(&mut text)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(12),
+                );
+            });
     }
 
     fn conversion_options(&mut self, ui: &mut Ui) {

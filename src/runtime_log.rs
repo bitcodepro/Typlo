@@ -285,9 +285,121 @@ mod crash {
     }
 }
 
+/// The latest log lines of a profile, oldest first, for the Log page in
+/// Settings. The rotated file is read first so a fresh rotation still shows
+/// recent history. Timestamps become readable UTC times.
+pub fn recent(profile: &Path, max_lines: usize, problems_only: bool) -> io::Result<String> {
+    let directory = profile.join("logs");
+    // Writers rotate under this lock, so holding it shared keeps both files
+    // from one moment: no line moves between them while they are read.
+    let _lock = match OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(directory.join("typlo.lock"))
+    {
+        Ok(lock) => {
+            lock.lock_shared()?;
+            Some(lock)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let mut text = String::new();
+    for name in ["typlo.previous.log", "typlo.log"] {
+        match fs::read(directory.join(name)) {
+            Ok(bytes) => text.push_str(&String::from_utf8_lossy(&bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let lines: Vec<String> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter(|line| !problems_only || is_problem(line))
+        .map(readable)
+        .collect();
+    Ok(lines[lines.len().saturating_sub(max_lines)..].join(
+        "
+",
+    ))
+}
+
+/// A warning or error line, as opposed to lifecycle information.
+pub fn is_problem(line: &str) -> bool {
+    let mut parts = line.split_whitespace();
+    parts.next();
+    matches!(parts.next(), Some("WARN" | "ERROR" | "PANIC"))
+}
+
+/// Replaces the leading millisecond timestamp with "YYYY-MM-DD HH:MM:SS UTC".
+pub fn readable(line: &str) -> String {
+    let Some((stamp, rest)) = line.split_once(' ') else {
+        return line.to_owned();
+    };
+    let Ok(millis) = stamp.parse::<u64>() else {
+        return line.to_owned();
+    };
+    let seconds = millis / 1000;
+    let (day_seconds, days) = (seconds % 86_400, (seconds / 86_400) as i64);
+    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC {rest}",
+        day_seconds / 3600,
+        day_seconds / 60 % 60,
+        day_seconds % 60
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_lines_are_readable_and_filter_problems() {
+        assert_eq!(
+            readable("1764720000123 ERROR resident v1 pid=2 boom"),
+            "2025-12-03 00:00:00 UTC ERROR resident v1 pid=2 boom"
+        );
+        assert_eq!(readable("not a log line"), "not a log line");
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(
+            logs.join("typlo.previous.log"),
+            "1000 WARN a v1 pid=1 old
+",
+        )
+        .unwrap();
+        fs::write(
+            logs.join("typlo.log"),
+            "2000 INFO a v1 pid=1 started
+3000 ERROR a v1 pid=1 failed
+",
+        )
+        .unwrap();
+        let all = recent(dir.path(), 10, false).unwrap();
+        assert_eq!(all.lines().count(), 3);
+        assert!(all.starts_with("1970-01-01 00:00:01 UTC WARN"));
+        let problems = recent(dir.path(), 10, true).unwrap();
+        assert_eq!(problems.lines().count(), 2);
+        assert!(!problems.contains("started"));
+        assert_eq!(
+            recent(dir.path(), 1, false).unwrap(),
+            "1970-01-01 00:00:03 UTC ERROR a v1 pid=1 failed"
+        );
+        assert_eq!(recent(&dir.path().join("missing"), 10, false).unwrap(), "");
+    }
 
     #[test]
     fn log_rotates_and_keeps_only_the_previous_file() {

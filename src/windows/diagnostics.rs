@@ -91,6 +91,24 @@ pub(super) fn automatic(
     source: Option<Language>,
     target: Option<Language>,
 ) {
+    // Words already in the right layout are the common case and stay out of
+    // the log; the typed text itself is never written.
+    if !matches!(reason, Decision::AlreadyRecognized | Decision::InvalidWord) {
+        crate::runtime_log::write(
+            if matches!(reason, Decision::Failed) {
+                "ERROR"
+            } else {
+                "INFO"
+            },
+            format_args!(
+                "Auto-correction {:?}: {:?} -> {:?} in {} us",
+                reason,
+                source,
+                target,
+                elapsed(start)
+            ),
+        );
+    }
     if let Ok(mut report) = shared.lock() {
         if report.automatic.len() == 20 {
             report.automatic.pop_back();
@@ -163,6 +181,18 @@ impl Timing {
         if let Ok(value) = result {
             self.applied(confirmed(value));
             return;
+        }
+        if let Err(error) = result {
+            crate::runtime_log::write(
+                "WARN",
+                format_args!(
+                    "{} failed in {}: {:?} ({})",
+                    self.operation,
+                    self.field,
+                    error.kind(),
+                    error.raw_os_error().unwrap_or(0)
+                ),
+            );
         }
         self.outcome = match result {
             Ok(_) => unreachable!(),

@@ -142,6 +142,9 @@ pub fn run(
                 viewer: None,
                 edit: None,
                 focus_seen: false,
+                activated: false,
+                escape_down: false,
+                escape_watch: None,
                 focus_search: true,
                 closing: false,
                 scroll_selected: false,
@@ -197,6 +200,12 @@ struct Window {
     viewer: Option<Viewer>,
     edit: Option<EntryEdit>,
     focus_seen: bool,
+    /// The first frame asked Windows for the foreground.
+    activated: bool,
+    /// Esc was down at the last check made while the window had no focus.
+    escape_down: bool,
+    /// Sees Esc system-wide while the popup has never had focus.
+    escape_watch: Option<windows::EscapeWatch>,
     focus_search: bool,
     closing: bool,
     scroll_selected: bool,
@@ -539,8 +548,50 @@ impl eframe::App for Window {
             return;
         }
         let focused = root.input(|input| input.focused);
+        if !self.activated {
+            self.activated = true;
+            if !focused && !windows::activate_popup(window(frame)) {
+                crate::runtime_log::write(
+                    "WARN",
+                    format_args!("Clipboard history opened without keyboard focus"),
+                );
+                match windows::EscapeWatch::start(root.ctx()) {
+                    Ok(watch) => self.escape_watch = Some(watch),
+                    Err(error) => crate::runtime_log::write(
+                        "WARN",
+                        format_args!("Esc watch for clipboard history failed: {error}"),
+                    ),
+                }
+            }
+        }
         if focused {
             self.focus_seen = true;
+            self.escape_watch = None;
+        } else if !self.focus_seen {
+            // Without focus egui gets no keys, so Esc is seen by a keyboard
+            // hook (every press, however short) or, if the hook could not be
+            // installed, by polling until the window has been focused once.
+            let down = self
+                .escape_watch
+                .as_ref()
+                .is_some_and(windows::EscapeWatch::pressed)
+                || unsafe {
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE,
+                    ))
+                } < 0;
+            let pressed = down && !self.escape_down;
+            self.escape_down = down;
+            if pressed {
+                crate::runtime_log::write(
+                    "WARN",
+                    format_args!("Clipboard history closed by Esc without keyboard focus"),
+                );
+                self.close(root);
+                return;
+            }
+            root.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
         }
         if self.viewer.is_none() && self.focus_seen && !focused {
             if self.ocr.is_some() || self.deleting_received.is_some() {
