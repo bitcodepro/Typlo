@@ -26,9 +26,8 @@ function Get-ReleaseVersion {
     if ($lock -notmatch ('(?m)^name = "typlo-rust"\r?\nversion = "' + [regex]::Escape($version) + '"')) { throw 'Cargo.lock version mismatch' }
     return $version
 }
-function Read-ReleaseManifest {
-    param([string]$Directory, [string]$Commit, [string]$Version, [switch]$AllowLegacy)
-    $manifest = Get-Content (Join-Path $Directory 'release-manifest.json') -Raw | ConvertFrom-Json
+function Get-ValidatedWindowsAssetNames {
+    param($Manifest, [string]$Commit, [string]$Version, [switch]$AllowLegacy)
     if ($manifest.commit -cne $Commit -or $manifest.version -cne $Version) { throw 'Artifact provenance mismatch' }
     $archiveName = 'typlo-win-x64.zip'
     $expected = @($archiveName, "$archiveName.sha256")
@@ -41,7 +40,7 @@ function Read-ReleaseManifest {
     } elseif ($AllowLegacy -and $Version -ceq '0.1.0' -and !$schema -and !$platform) {
         # Keep historical v0.1.0 assets verifiable without changing/deleting them.
         $archiveName = 'typlo-rust-win-x64.zip'
-        $expected = @('Typlo-0.1.0-Portable-win-x64.zip', $archiveName, "$archiveName.sha256")
+        $expected = @($archiveName, "$archiveName.sha256", 'Typlo-0.1.0-Portable-win-x64.zip')
     } else {
         throw 'Unsupported release manifest schema/platform'
     }
@@ -49,6 +48,17 @@ function Read-ReleaseManifest {
     foreach ($name in $expected) {
         $entries = @($manifest.assets | Where-Object { $_.name -ceq $name })
         if ($entries.Count -ne 1 -or $entries[0].sha256 -cnotmatch '^[a-f0-9]{64}$') { throw "Invalid asset: $name" }
+    }
+    return $expected
+}
+function Read-ReleaseManifest {
+    param([string]$Directory, [string]$Commit, [string]$Version, [switch]$AllowLegacy)
+    $manifest = Get-Content (Join-Path $Directory 'release-manifest.json') -Raw | ConvertFrom-Json
+    $expected = @(Get-ValidatedWindowsAssetNames $manifest $Commit $Version -AllowLegacy:$AllowLegacy)
+    $archiveName = $expected[0]
+    $schema = $manifest.PSObject.Properties['schema_version']
+    foreach ($name in $expected) {
+        $entries = @($manifest.assets | Where-Object { $_.name -ceq $name })
         $file = Join-Path $Directory $name
         if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() -cne $entries[0].sha256) { throw "Asset digest mismatch: $name" }
     }
