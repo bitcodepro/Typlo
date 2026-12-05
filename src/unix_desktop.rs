@@ -334,7 +334,10 @@ pub fn parent_lifetime(command: &mut Command) {
 #[cfg(target_os = "macos")]
 fn macos_launch_agent(executable: &Path) -> io::Result<String> {
     // A standalone settings binary still belongs to the older two-file layout.
-    let executable = if executable.file_name().is_some_and(|name| name == "typlo-settings") {
+    let executable = if executable
+        .file_name()
+        .is_some_and(|name| name == "typlo-settings")
+    {
         executable.with_file_name("typlo-rust")
     } else {
         executable.to_owned()
@@ -360,7 +363,9 @@ fn macos_launch_agent(executable: &Path) -> io::Result<String> {
 fn macos_launch_agent_uses_bundle_executable() {
     let path = Path::new("/Applications/Typlo & Tools.app/Contents/MacOS/Typlo");
     let plist = macos_launch_agent(path).unwrap();
-    assert!(plist.contains("<array><string>/Applications/Typlo &amp; Tools.app/Contents/MacOS/Typlo</string></array>"));
+    assert!(plist.contains(
+        "<array><string>/Applications/Typlo &amp; Tools.app/Contents/MacOS/Typlo</string></array>"
+    ));
     assert!(plist.contains("<key>RunAtLoad</key><true/>"));
 
     let legacy = macos_launch_agent(Path::new("/Applications/Portable/typlo-settings")).unwrap();
@@ -385,4 +390,45 @@ fn macos_launch_agent_uses_bundle_executable_when_migrating() {
     let inode = fs::metadata(&plist).unwrap().ino();
     sync_macos_launch_agent(&plist, new).unwrap();
     assert_eq!(fs::metadata(&plist).unwrap().ino(), inode);
+}
+
+pub(crate) fn spawn_ready(executable: &Path, profile: &Path) -> io::Result<()> {
+    use std::io::Read;
+
+    let status = tempfile::tempdir()?;
+    let ready = status.path().join("ready");
+    let log = status.path().join("stderr");
+    let mut child = Command::new(executable)
+        .arg("--managed-resident")
+        .arg(profile)
+        .arg(&ready)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&log)?)
+        .spawn()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let mut detail = String::new();
+            std::fs::File::open(&log)?
+                .take(4096)
+                .read_to_string(&mut detail)?;
+            return Err(io::Error::other(format!(
+                "Resident exited with {status}. {}",
+                detail.trim()
+            )));
+        }
+        if fs::read(&ready).ok().as_deref() == Some(b"ready") {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Resident did not report readiness",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }

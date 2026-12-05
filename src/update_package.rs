@@ -37,6 +37,13 @@ struct Asset {
 }
 
 pub fn check(installed: &str, asset_name: &str) -> io::Result<Option<Update>> {
+    check_with_asset(installed, |_| asset_name.to_owned())
+}
+
+pub(crate) fn check_with_asset(
+    installed: &str,
+    asset_name: impl Fn(&str) -> String,
+) -> io::Result<Option<Update>> {
     let installed = version(installed).ok_or_else(|| invalid("Invalid installed version"))?;
     #[cfg(windows)]
     let workspace = tempfile::tempdir_in(crate::windows::update::installation_root()?)?;
@@ -46,11 +53,20 @@ pub fn check(installed: &str, asset_name: &str) -> io::Result<Option<Update>> {
     download(FEED, &response, 2 * 1024 * 1024, 20)?;
     let releases: Vec<Release> =
         serde_json::from_reader(File::open(response)?).map_err(io::Error::other)?;
-    Ok(select_update(releases, installed, asset_name))
+    Ok(select_update_with_asset(releases, installed, asset_name))
 }
 
 // Startup and manual checks share this selection contract on every platform.
+#[cfg(test)]
 fn select_update(releases: Vec<Release>, installed: [u32; 3], asset_name: &str) -> Option<Update> {
+    select_update_with_asset(releases, installed, |_| asset_name.to_owned())
+}
+
+fn select_update_with_asset(
+    releases: Vec<Release>,
+    installed: [u32; 3],
+    asset_name: impl Fn(&str) -> String,
+) -> Option<Update> {
     releases
         .into_iter()
         .filter(|release| !release.draft && !release.prerelease)
@@ -60,6 +76,7 @@ fn select_update(releases: Vec<Release>, installed: [u32; 3], asset_name: &str) 
             if newer <= installed {
                 return None;
             }
+            let asset_name = asset_name(&release.tag_name);
             let asset = release
                 .assets
                 .into_iter()
@@ -362,6 +379,22 @@ mod tests {
             [0, 1, 0],
             asset,
         )
+    }
+
+    #[test]
+    fn macos_selects_latest_published_arm64_archive() {
+        let releases = vec![
+            release("v0.1.32", "typlo-win-x64.zip"),
+            release("v0.1.31", "typlo-macos-arm64-v0.1.31.tar.gz"),
+            release("v0.1.30", "typlo-macos-arm64-v0.1.30.tar.gz"),
+        ];
+        let chosen = select_update_with_asset(
+            serde_json::from_value(json!(releases)).unwrap(),
+            [0, 1, 28],
+            |tag| format!("typlo-macos-arm64-{tag}.tar.gz"),
+        )
+        .unwrap();
+        assert_eq!(chosen.version, "0.1.31");
     }
 
     #[test]

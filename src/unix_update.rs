@@ -1,14 +1,13 @@
 pub use crate::update_package::Update;
 use crate::{
-    config, unix_desktop,
+    config,
+    unix_desktop::{self, spawn_ready},
     update_package::{self, MAX_PACKAGE, download, version},
 };
 use std::{
-    fs::{self, File},
-    io::{self, Read},
+    fs, io,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const MARKER: &str = "active-version";
@@ -141,47 +140,10 @@ fn executable(root: &Path, version: &str) -> PathBuf {
     root.join("versions").join(version).join(BINARIES[0])
 }
 
-fn spawn_ready(executable: &Path, profile: &Path) -> io::Result<()> {
-    let status = tempfile::tempdir()?;
-    let ready = status.path().join("ready");
-    let log = status.path().join("stderr");
-    let mut child = Command::new(executable)
-        .arg("--managed-resident")
-        .arg(profile)
-        .arg(&ready)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(File::create(&log)?)
-        .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(8);
-    loop {
-        if let Some(status) = child.try_wait()? {
-            let mut detail = String::new();
-            File::open(&log)?.take(4096).read_to_string(&mut detail)?;
-            return Err(io::Error::other(format!(
-                "Resident exited with {status}. {}",
-                detail.trim()
-            )));
-        }
-        if fs::read(&ready).ok().as_deref() == Some(b"ready") {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Resident did not report readiness",
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::{os::unix::fs::PermissionsExt, time::Instant};
 
     #[test]
     fn failing_managed_resident_leaves_previous_version_selected() {
