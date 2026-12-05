@@ -750,7 +750,7 @@ impl eframe::App for View {
                                         ui.available_width(),
                                     );
                                     layout.wrap.max_rows = 4;
-                                    ui.label(layout);
+                                    ui.add(egui::Label::new(layout).selectable(false));
                                 }
                             }
                             row.context_menu(|ui| {
