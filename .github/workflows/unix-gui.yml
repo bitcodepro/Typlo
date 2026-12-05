@@ -74,6 +74,8 @@ jobs:
           version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -1)
           test "v$version" = "$RELEASE_TAG"
           cargo build --locked --release --target aarch64-apple-darwin --features gui --bin typlo-rust
+      - name: Verify macOS login launch configuration
+        run: cargo test --locked --target aarch64-apple-darwin --features gui --lib macos_launch_agent_uses_bundle_executable
       - name: Package and verify Typlo.app
         run: |
           set -euo pipefail
