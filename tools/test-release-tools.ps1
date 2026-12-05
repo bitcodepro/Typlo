@@ -123,7 +123,13 @@ function gh {
     if ($key -eq 'api repos/example/repo/releases/1') { return ($global:TyploReleaseMock.release | ConvertTo-Json -Depth 15 -Compress) }
     if ($key -match '^release download ') {
         $target = $Arguments[[array]::IndexOf($Arguments, '--dir') + 1]
-        Copy-Item "$global:TyploReleaseMockDirectory/*" $target
+        $patterns = @(for ($index = 0; $index -lt $Arguments.Count; $index++) {
+            if ($Arguments[$index] -ceq '--pattern') { $Arguments[$index + 1] }
+        })
+        if (!$patterns.Count) { throw 'Published release downloads must use explicit asset names' }
+        foreach ($name in $patterns) {
+            Copy-Item -LiteralPath (Join-Path $global:TyploReleaseMockDirectory $name) -Destination $target
+        }
         return
     }
     if ($key -match '^api --method POST repos/example/repo/releases ') {
@@ -187,6 +193,12 @@ $laterManifest.commit = 'b' * 40
 $laterManifest | ConvertTo-Json -Depth 5 | Set-Content $currentManifestPath
 & "$mockRoot/tools/publish-windows-release.ps1" -Repository example/repo -Commit ('b' * 40)
 if ($global:TyploReleaseMock.writes -or $global:TyploReleaseMock.release.assets.Count -ne 3) { throw 'Same-version new-commit no-op mutated historical assets' }
+# A Mac archive can be listed by GitHub even when its download is unavailable.
+$windowsAssets = $global:TyploReleaseMock.release.assets
+$global:TyploReleaseMock.release.assets += [pscustomobject]@{ name = 'typlo-macos-arm64-v0.1.1.tar.gz'; state = 'uploaded' }
+& "$mockRoot/tools/publish-windows-release.ps1" -Repository example/repo -Commit ('b' * 40)
+if ($global:TyploReleaseMock.writes) { throw 'Windows revalidation mutated the published release' }
+$global:TyploReleaseMock.release.assets = $windowsAssets
 # Queue publication must never turn a different source into this legacy no-op.
 Assert-Rejected { & "$mockRoot/tools/publish-windows-release.ps1" -Repository example/repo -Commit ('b' * 40) -ExactCommit }
 if ($global:TyploReleaseMock.writes) { throw 'Exact queue mode mutated another source release' }
