@@ -75,6 +75,16 @@ $manifestHash = (Get-FileHash "$fixture/release-manifest.json" -Algorithm SHA256
 $uploaded = @($assets | ForEach-Object { [pscustomobject]@{ name = $_.name; digest = "sha256:$($_.sha256)"; state = 'uploaded' } })
 $uploaded += [pscustomobject]@{ name = 'release-manifest.json'; digest = "sha256:$manifestHash"; state = 'uploaded' }
 Test-UploadedAssets $uploaded $manifest $manifestHash
+$withMac = $uploaded + @(
+    [pscustomobject]@{ name = "typlo-macos-arm64-v$($manifest.version).tar.gz"; state = 'uploaded' }
+    [pscustomobject]@{ name = "typlo-macos-arm64-v$($manifest.version).tar.gz.sha256"; state = 'uploaded' }
+)
+Test-UploadedAssets $withMac $manifest $manifestHash -AllowMacArchive
+Assert-Rejected { Test-UploadedAssets $withMac $manifest $manifestHash }
+Assert-Rejected {
+    $unknown = $withMac + [pscustomobject]@{ name = 'unexpected.zip' }
+    Test-UploadedAssets $unknown $manifest $manifestHash -AllowMacArchive
+}
 Assert-Rejected { Test-UploadedAssets $uploaded[0..1] $manifest $manifestHash }
 $uploaded[0].digest = 'sha256:' + ('0' * 64)
 Assert-Rejected { Test-UploadedAssets $uploaded $manifest $manifestHash }
