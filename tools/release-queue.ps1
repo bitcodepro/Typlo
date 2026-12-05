@@ -123,7 +123,7 @@ function Assert-QueuePublished {
     Test-ReleaseDescriptor $manifest $Commit $Version
     if ($Record) { Assert-QueueInputs $manifest $Record $Root }
     $hash = (Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant()
-    Test-UploadedAssets $Release.assets $manifest $hash
+    Test-UploadedAssets $Release.assets $manifest $hash -AllowMacArchive
 }
 function Find-QueueHead {
     param([string]$Root, [string]$Tip, [string]$Repository)
