@@ -43,7 +43,7 @@ if ($existing.Count) {
         [void](Invoke-GitHub @('release', 'download', $tag, '--repo', $Repository, '--dir', $temporary))
         $original = Read-ReleaseManifest -Directory $temporary -Commit $tagCommit -Version $version -AllowLegacy
         $digest = (Get-FileHash "$temporary/release-manifest.json" -Algorithm SHA256).Hash.ToLowerInvariant()
-        Test-UploadedAssets -Assets $release.assets -Manifest $original -ManifestDigest $digest
+        Test-UploadedAssets -Assets $release.assets -Manifest $original -ManifestDigest $digest -AllowMacArchive
         if ($tagCommit -ceq $Commit) {
             Write-Host "Release $tag already published and verified for $Commit"
         } else {
