@@ -228,9 +228,33 @@ pub fn autostart(profile: &Path, enabled: bool) -> io::Result<()> {
         }
         format!("[Desktop Entry]\nType=Application\nName=Typlo\nExec=\"{path}\"\nTerminal=false\n")
     };
+    #[cfg(target_os = "linux")]
+    return atomic_write(&path, entry.as_bytes());
+
     #[cfg(target_os = "macos")]
-    let entry = macos_launch_agent(&env::current_exe()?)?;
-    atomic_write(&path, entry.as_bytes())
+    sync_macos_launch_agent(&path, &env::current_exe()?)
+}
+
+#[cfg(target_os = "macos")]
+pub fn migrate_bundled_autostart(profile: &Path) -> io::Result<()> {
+    if env::current_exe()?.ends_with("Contents/MacOS/Typlo")
+        && crate::config::load(profile)?.start_with_windows
+    {
+        autostart(profile, true)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn sync_macos_launch_agent(path: &Path, executable: &Path) -> io::Result<()> {
+    let entry = macos_launch_agent(executable)?;
+    match fs::read(path) {
+        Ok(existing) if existing == entry.as_bytes() => return Ok(()),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    atomic_write(path, entry.as_bytes())
 }
 
 #[derive(Default)]
@@ -341,4 +365,24 @@ fn macos_launch_agent_uses_bundle_executable() {
 
     let legacy = macos_launch_agent(Path::new("/Applications/Portable/typlo-settings")).unwrap();
     assert!(legacy.contains("<array><string>/Applications/Portable/typlo-rust</string></array>"));
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_launch_agent_uses_bundle_executable_when_migrating() {
+    let temp = tempfile::tempdir().unwrap();
+    let plist = temp.path().join("com.bitcodepro.typlo-rust.plist");
+    let old = Path::new("/Downloads/Typlo/typlo-rust");
+    let new = Path::new("/Applications/Typlo.app/Contents/MacOS/Typlo");
+    fs::write(&plist, macos_launch_agent(old).unwrap()).unwrap();
+
+    sync_macos_launch_agent(&plist, new).unwrap();
+    let migrated = fs::read_to_string(&plist).unwrap();
+    assert_eq!(migrated, macos_launch_agent(new).unwrap());
+    assert!(!migrated.contains("/Downloads/"));
+
+    use std::os::unix::fs::MetadataExt;
+    let inode = fs::metadata(&plist).unwrap().ino();
+    sync_macos_launch_agent(&plist, new).unwrap();
+    assert_eq!(fs::metadata(&plist).unwrap().ino(), inode);
 }
