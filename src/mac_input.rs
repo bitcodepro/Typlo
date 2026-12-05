@@ -939,6 +939,7 @@ fn apply_typing(
     }
     let started = Instant::now();
     let mut reason = Decision::Unverified;
+    let allowed = keyboard.installed_cycle(settings.cycle_for(&process));
     let target = session.correct_word(editor, word, |token| {
         let (suggestion, decision) = vocabulary
             .as_mut()
@@ -947,7 +948,7 @@ fn apply_typing(
                 dictionary,
                 token,
                 source,
-                settings.cycle_for(&process),
+                &allowed,
                 settings.protect_technical,
             )?;
         reason = decision;

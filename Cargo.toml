@@ -38,7 +38,7 @@ winit = { version = "0.30", optional = true, default-features = false }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "libc", "objc2-core-foundation", "NSPasteboard", "NSPasteboardItem", "NSRunningApplication",
-    "NSAlert", "NSApplication", "NSEvent", "NSGraphicsContext", "NSImage", "NSResponder", "NSStatusBar", "NSStatusItem", "NSStatusBarButton",
+    "NSAlert", "NSApplication", "NSEvent", "NSGraphicsContext", "NSImage", "NSWorkspace", "NSResponder", "NSStatusBar", "NSStatusItem", "NSStatusBarButton",
     "NSButton", "NSControl", "NSView", "NSMenu", "NSMenuItem",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSString", "NSObject"] }

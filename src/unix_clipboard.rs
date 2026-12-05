@@ -440,15 +440,15 @@ mod platform {
         let mut version = autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount());
         let mut store = None;
         loop {
-            thread::sleep(Duration::from_millis(250));
-            autoreleasepool(|_| -> io::Result<()> {
+            thread::sleep(Duration::from_millis(100));
+            let result = autoreleasepool(|_| -> io::Result<()> {
                 let board = NSPasteboard::generalPasteboard();
                 let change = board.changeCount();
                 if version == change {
                     return Ok(());
                 }
-                version = change;
                 let settings = config::load(&profile)?;
+                version = change;
                 if !settings.history_enabled || crate::unix_history::paused(&profile) {
                     return Ok(());
                 }
@@ -480,7 +480,11 @@ mod platform {
                     eprintln!("Typlo clipboard: {error}");
                 }
                 Ok(())
-            })?;
+            });
+            if let Err(error) = result {
+                eprintln!("Typlo clipboard: {error}");
+                thread::sleep(Duration::from_secs(1));
+            }
         }
     }
 
@@ -522,16 +526,29 @@ mod platform {
                     return Some(Clip::Image(image));
                 }
             }
-            let text = board
-                .dataForType(NSPasteboardTypeString)
-                .and_then(|item| data(&item, text_limit))?;
-            let text = String::from_utf8(text).ok()?;
+            let text = board.stringForType(NSPasteboardTypeString)?.to_string();
+            if text.is_empty() || text.len() > text_limit {
+                return None;
+            }
             let html = board
                 .dataForType(NSPasteboardTypeHTML)
                 .and_then(|item| data(&item, text_limit))
                 .and_then(|data| String::from_utf8(data).ok());
             Some(Clip::Text { text, html })
         }
+    }
+    #[cfg(test)]
+    #[test]
+    fn captures_native_unicode_copy_text() {
+        autoreleasepool(|_| {
+            use objc2_foundation::NSString;
+
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            let original = NSString::from_str("Hello — привет 👋");
+            assert!(unsafe { board.setString_forType(&original, NSPasteboardTypeString) });
+            let clip = capture(&board, &config::Config::default());
+            assert!(matches!(clip, Some(Clip::Text { text, .. }) if text == original.to_string()));
+        });
     }
 }
 

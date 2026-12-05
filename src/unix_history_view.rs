@@ -26,11 +26,23 @@ pub fn run(profile: PathBuf, origin: Option<[u32; 2]>) -> Result<(), Box<dyn std
                 .with_resizable(false)
                 .with_decorations(false)
                 .with_taskbar(false)
+                .with_active(true)
                 .with_transparent(true)
                 .with_always_on_top(),
+            #[cfg(target_os = "macos")]
+            event_loop_builder: Some(Box::new(|builder| {
+                use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+                builder
+                    .with_activation_policy(ActivationPolicy::Accessory)
+                    .with_activate_ignoring_other_apps(true);
+            })),
             ..Default::default()
         },
         Box::new(move |creation| {
+            #[cfg(target_os = "macos")]
+            creation
+                .egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Focus);
             crate::appearance::configure(&creation.egui_ctx);
             crate::locale::theme(&creation.egui_ctx, appearance.ui_theme);
             crate::locale::fonts(&creation.egui_ctx, &appearance.ui_language);
