@@ -201,8 +201,9 @@ pub fn autostart(profile: &Path, enabled: bool) -> io::Result<()> {
             Err(error) => Err(error),
         };
     }
-    let directory = path.parent().expect("autostart path has a directory");
+    #[cfg(target_os = "linux")]
     let executable = env::current_exe()?.with_file_name("typlo-rust");
+    #[cfg(target_os = "linux")]
     let executable = executable
         .to_str()
         .filter(|value| !value.contains(['\r', '\n']))
@@ -228,19 +229,7 @@ pub fn autostart(profile: &Path, enabled: bool) -> io::Result<()> {
         format!("[Desktop Entry]\nType=Application\nName=Typlo\nExec=\"{path}\"\nTerminal=false\n")
     };
     #[cfg(target_os = "macos")]
-    let entry = {
-        let executable = executable
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
-        format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
-          <key>Label</key><string>com.bitcodepro.typlo-rust</string>\
-          <key>ProgramArguments</key><array><string>{executable}</string></array>\
-          <key>RunAtLoad</key><true/></dict></plist>\n"
-        )
-    };
-    let _ = directory;
+    let entry = macos_launch_agent(&env::current_exe()?)?;
     atomic_write(&path, entry.as_bytes())
 }
 
@@ -316,4 +305,40 @@ pub fn parent_lifetime(command: &mut Command) {
             Ok(())
         });
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_launch_agent(executable: &Path) -> io::Result<String> {
+    // A standalone settings binary still belongs to the older two-file layout.
+    let executable = if executable.file_name().is_some_and(|name| name == "typlo-settings") {
+        executable.with_file_name("typlo-rust")
+    } else {
+        executable.to_owned()
+    };
+    let executable = executable
+        .to_str()
+        .filter(|value| !value.contains(['\r', '\n']))
+        .ok_or_else(|| io::Error::other("Invalid executable path"))?;
+    let executable = executable
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    Ok(format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+          <key>Label</key><string>com.bitcodepro.typlo-rust</string>\
+          <key>ProgramArguments</key><array><string>{executable}</string></array>\
+          <key>RunAtLoad</key><true/></dict></plist>\n"
+    ))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_launch_agent_uses_bundle_executable() {
+    let path = Path::new("/Applications/Typlo & Tools.app/Contents/MacOS/Typlo");
+    let plist = macos_launch_agent(path).unwrap();
+    assert!(plist.contains("<array><string>/Applications/Typlo &amp; Tools.app/Contents/MacOS/Typlo</string></array>"));
+    assert!(plist.contains("<key>RunAtLoad</key><true/>"));
+
+    let legacy = macos_launch_agent(Path::new("/Applications/Portable/typlo-settings")).unwrap();
+    assert!(legacy.contains("<array><string>/Applications/Portable/typlo-rust</string></array>"));
 }
