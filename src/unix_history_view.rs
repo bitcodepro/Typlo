@@ -636,12 +636,70 @@ impl eframe::App for View {
                     .max_height(list_height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        let row_padding = egui::vec2(8., 7.);
+                        let badge_size = 20.;
+                        let preview_indent = 28.;
+                        let preview_end_padding = 27.;
                         for index in 0..shown {
                             let entry = self.entries[index].clone();
+                            let width = ui.available_width();
+                            let content_width =
+                                (width - row_padding.x - preview_indent - preview_end_padding)
+                                    .max(1.);
+                            let text_preview = (entry.kind != 2).then(|| {
+                                let text = entry
+                                    .preview
+                                    .lines()
+                                    .take(4)
+                                    .map(|line| {
+                                        if entry.kind == 3 {
+                                            let name = std::path::Path::new(line)
+                                                .file_name()
+                                                .and_then(|name| name.to_str())
+                                                .unwrap_or(line);
+                                            format!("📄 {name}")
+                                        } else {
+                                            line.replace('\t', " ")
+                                        }
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                let mut layout = egui::text::LayoutJob::simple(
+                                    text,
+                                    egui::FontId::proportional(13.5),
+                                    ui.visuals().text_color(),
+                                    content_width,
+                                );
+                                layout.wrap.max_rows = 4;
+                                ui.fonts_mut(|fonts| fonts.layout_job(layout))
+                            });
+                            let image_preview =
+                                self.thumbnails.get(&entry.id).and_then(Option::as_ref).map(
+                                    |texture| {
+                                        let source = egui::load::SizedTexture::from_handle(texture);
+                                        let image = egui::Image::new(source)
+                                            .max_height(110.)
+                                            .max_width(content_width.min(360.))
+                                            .corner_radius(5);
+                                        let size = image.calc_size(
+                                            egui::vec2(content_width, 110.),
+                                            Some(texture.size_vec2()),
+                                        );
+                                        (image, size)
+                                    },
+                                );
+                            let preview_height = text_preview.as_ref().map_or_else(
+                                || {
+                                    image_preview
+                                        .as_ref()
+                                        .map_or(badge_size, |(_, size)| size.y + 2.)
+                                },
+                                |text| text.size().y,
+                            );
                             let (rect, row) = ui.allocate_exact_size(
                                 egui::vec2(
-                                    ui.available_width(),
-                                    if entry.kind == 2 { 138. } else { 86. },
+                                    width,
+                                    preview_height.max(badge_size) + 2. * row_padding.y,
                                 ),
                                 egui::Sense::click(),
                             );
@@ -661,12 +719,12 @@ impl eframe::App for View {
                                 ui.painter()
                                     .rect_filled(rect, 8, ui.visuals().selection.bg_fill);
                             }
-                            let left = rect.left() + 8.;
-                            let top = rect.top() + 7.;
+                            let left = rect.left() + row_padding.x;
+                            let top = rect.top() + row_padding.y;
                             if index < 9 {
                                 let badge = egui::Rect::from_min_size(
                                     egui::pos2(left, top),
-                                    egui::vec2(20., 20.),
+                                    egui::Vec2::splat(badge_size),
                                 );
                                 ui.painter().rect_filled(
                                     badge,
@@ -691,66 +749,41 @@ impl eframe::App for View {
                                 );
                             }
                             let content = egui::Rect::from_min_max(
-                                egui::pos2(left + 28., top),
-                                egui::pos2(rect.right() - 27., rect.bottom() - 2.),
+                                egui::pos2(left + preview_indent, top),
+                                egui::pos2(
+                                    rect.right() - preview_end_padding,
+                                    rect.bottom() - row_padding.y,
+                                ),
                             );
-                            {
+                            if let Some(text) = text_preview {
+                                ui.painter().with_clip_rect(content).galley(
+                                    content.min,
+                                    text,
+                                    ui.visuals().text_color(),
+                                );
+                            } else {
+                                if image_preview.is_none() {
+                                    self.thumbnail(entry.id, ui.ctx());
+                                }
                                 let mut ui = ui.new_child(
                                     egui::UiBuilder::new().id_salt(entry.id).max_rect(content),
                                 );
                                 ui.set_clip_rect(ui.clip_rect().intersect(content));
-                                if entry.kind == 2 {
-                                    self.thumbnail(entry.id, ui.ctx());
-                                    match self.thumbnails.get(&entry.id) {
-                                        Some(Some(image)) => {
-                                            egui::Frame::new()
-                                                .stroke(border)
-                                                .corner_radius(6)
-                                                .show(&mut ui, |ui| {
-                                                    ui.add(
-                                                        egui::Image::new(image)
-                                                            .max_height(110.)
-                                                            .max_width(360.)
-                                                            .corner_radius(5),
-                                                    );
-                                                });
-                                        }
-                                        Some(None) => {
-                                            ui.label(tr(
-                                                "history.loadFailed",
-                                                "Image preview unavailable",
-                                            ));
-                                        }
-                                        None => {
-                                            ui.spinner();
-                                        }
-                                    }
-                                } else {
-                                    let text = entry
-                                        .preview
-                                        .lines()
-                                        .take(4)
-                                        .map(|line| {
-                                            if entry.kind == 3 {
-                                                let name = std::path::Path::new(line)
-                                                    .file_name()
-                                                    .and_then(|name| name.to_str())
-                                                    .unwrap_or(line);
-                                                format!("📄 {name}")
-                                            } else {
-                                                line.replace('\t', " ")
-                                            }
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join("\n");
-                                    let mut layout = egui::text::LayoutJob::simple(
-                                        text,
-                                        egui::FontId::proportional(13.5),
-                                        ui.visuals().text_color(),
-                                        ui.available_width(),
+                                if let Some((image, _)) = image_preview {
+                                    egui::Frame::new()
+                                        .stroke(border)
+                                        .corner_radius(6)
+                                        .show(&mut ui, |ui| ui.add(image));
+                                } else if self.thumbnails.contains_key(&entry.id) {
+                                    ui.add(
+                                        egui::Label::new(tr(
+                                            "history.loadFailed",
+                                            "Image preview unavailable",
+                                        ))
+                                        .selectable(false),
                                     );
-                                    layout.wrap.max_rows = 4;
-                                    ui.add(egui::Label::new(layout).selectable(false));
+                                } else {
+                                    ui.spinner();
                                 }
                             }
                             row.context_menu(|ui| {
