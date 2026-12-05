@@ -410,7 +410,7 @@ mod platform {
         NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeHTML, NSPasteboardTypePNG,
         NSPasteboardTypeString, NSPasteboardTypeTIFF,
     };
-    use objc2_foundation::NSData;
+    use objc2_foundation::{NSData, NSUTF8StringEncoding};
     use std::{path::PathBuf, ptr::NonNull, thread, time::Duration};
 
     pub fn start(profile: &Path) -> io::Result<()> {
@@ -526,10 +526,14 @@ mod platform {
                     return Some(Clip::Image(image));
                 }
             }
-            let text = board.stringForType(NSPasteboardTypeString)?.to_string();
-            if text.is_empty() || text.len() > text_limit {
+            let text = board.stringForType(NSPasteboardTypeString)?;
+            // UTF-16 code units are a lower bound on valid UTF-8 bytes.
+            if !(1..=text_limit).contains(&text.length())
+                || !(1..=text_limit).contains(&text.lengthOfBytesUsingEncoding(NSUTF8StringEncoding))
+            {
                 return None;
             }
+            let text = text.to_string();
             let html = board
                 .dataForType(NSPasteboardTypeHTML)
                 .and_then(|item| data(&item, text_limit))
@@ -548,6 +552,30 @@ mod platform {
             assert!(unsafe { board.setString_forType(&original, NSPasteboardTypeString) });
             let clip = capture(&board, &config::Config::default());
             assert!(matches!(clip, Some(Clip::Text { text, .. }) if text == original.to_string()));
+        });
+    }
+    #[cfg(test)]
+    #[test]
+    fn checks_mac_clipboard_utf8_limit_at_the_boundary() {
+        autoreleasepool(|_| {
+            use objc2_foundation::NSString;
+
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            let settings = config::Config {
+                history_text_kib: 1,
+                ..Default::default()
+            };
+
+            for (count, accepted) in [(512, true), (513, false)] {
+                let text = NSString::from_str(&"я".repeat(count));
+                assert!(unsafe { board.setString_forType(&text, NSPasteboardTypeString) });
+                let clip = capture(&board, &settings);
+                if accepted {
+                    assert!(matches!(clip, Some(Clip::Text { text, .. }) if text.len() == 1024));
+                } else {
+                    assert!(clip.is_none());
+                }
+            }
         });
     }
 }
