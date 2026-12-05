@@ -407,6 +407,8 @@ pub(crate) fn spawn_ready(executable: &Path, profile: &Path) -> io::Result<()> {
         .stderr(std::fs::File::create(&log)?)
         .spawn()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    #[cfg(target_os = "macos")]
+    let mut ready_since = None;
     loop {
         if let Some(status) = child.try_wait()? {
             let mut detail = String::new();
@@ -419,7 +421,16 @@ pub(crate) fn spawn_ready(executable: &Path, profile: &Path) -> io::Result<()> {
             )));
         }
         if fs::read(&ready).ok().as_deref() == Some(b"ready") {
+            #[cfg(target_os = "linux")]
             return Ok(());
+            #[cfg(target_os = "macos")]
+            if ready_since
+                .get_or_insert_with(std::time::Instant::now)
+                .elapsed()
+                >= std::time::Duration::from_millis(300)
+            {
+                return Ok(());
+            }
         }
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();

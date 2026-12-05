@@ -293,7 +293,10 @@ mod tests {
         let replacement = work.path().join("Typlo.app");
         for (bundle, script) in [
             (&previous, "#!/bin/sh\nprintf ready > \"$3\"\nsleep 1\n"),
-            (&replacement, "#!/bin/sh\nexit 12\n"),
+            (
+                &replacement,
+                "#!/bin/sh\nprintf ready > \"$3\"\nsleep 0.1\nexit 12\n",
+            ),
         ] {
             let binary = bundle.join(EXECUTABLE);
             fs::create_dir_all(binary.parent().unwrap()).unwrap();
