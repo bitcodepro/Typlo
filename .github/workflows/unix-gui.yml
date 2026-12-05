@@ -74,8 +74,8 @@ jobs:
           version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -1)
           test "v$version" = "$RELEASE_TAG"
           cargo build --locked --release --target aarch64-apple-darwin --features gui --bin typlo-rust
-      - name: Verify macOS login launch configuration
-        run: cargo test --locked --target aarch64-apple-darwin --features gui --lib macos_launch_agent_uses_bundle_executable
+      - name: Test macOS build and update code
+        run: cargo test --locked --target aarch64-apple-darwin --features gui --lib
       - name: Package and verify Typlo.app
         run: |
           set -euo pipefail
@@ -115,7 +115,10 @@ jobs:
           test "$(find "$app/Contents/MacOS" -type f | wc -l | tr -d ' ')" = 1
           codesign --force --sign - "$app"
           codesign --verify --deep --strict "$app"
-          tar -czf "$RUNNER_TEMP/typlo-macos-arm64-$RELEASE_TAG.tar.gz" -C "$stage" Typlo.app README.md LICENSE
+          archive="$RUNNER_TEMP/typlo-macos-arm64-$RELEASE_TAG.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$archive" -C "$stage" Typlo.app README.md LICENSE
+          digest=$(shasum -a 256 "$archive" | cut -d' ' -f1)
+          "$app/Contents/MacOS/Typlo" --verify-macos-update "$archive" "${RELEASE_TAG#v}" "$digest"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: typlo-macos-arm64-${{ needs.plan.outputs.tag }}

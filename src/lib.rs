@@ -42,7 +42,10 @@ pub mod unix_desktop;
 pub mod unix_history;
 #[cfg(all(feature = "gui", any(target_os = "linux", target_os = "macos")))]
 pub mod unix_history_view;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub mod unix_update;
+#[cfg(target_os = "macos")]
+#[path = "mac_update.rs"]
 pub mod unix_update;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod update_package;

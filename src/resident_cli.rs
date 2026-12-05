@@ -25,7 +25,9 @@ pub fn main() {
     if let Err(error) = run() {
         typlo_rust::runtime_error!("Typlo Rust: {error}");
         #[cfg(all(target_os = "macos", feature = "gui"))]
-        if env::args_os().len() == 1 && error.to_string() == "Allow Typlo in macOS Accessibility settings" {
+        if env::args_os().len() == 1
+            && error.to_string() == "Allow Typlo in macOS Accessibility settings"
+        {
             mac_accessibility_alert();
         }
         #[cfg(windows)]
@@ -46,8 +48,15 @@ fn mac_gui_requested() -> bool {
     match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
         Some("--history") => args.next().is_some(),
         Some(
-            "--settings" | "--shortcuts" | "--tools" | "--dictionary" | "--open-updates"
-            | "--selection-tools" | "--layout-choice-preview" | "--spelling-review",
+            "--settings"
+            | "--shortcuts"
+            | "--tools"
+            | "--dictionary"
+            | "--open-updates"
+            | "--selection-tools"
+            | "--layout-choice-preview"
+            | "--spelling-review"
+            | "--updated",
         ) => true,
         _ => false,
     }
@@ -143,6 +152,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Err(error) = typlo_rust::unix_desktop::migrate_bundled_autostart(&profile) {
                 typlo_rust::runtime_error!("Typlo autostart migration: {error}");
             }
+            #[cfg(target_os = "macos")]
+            desktop::run(&profile)?;
+            #[cfg(target_os = "linux")]
             if !typlo_rust::unix_update::launch_installed(&profile)? {
                 desktop::run(&profile)?;
             }
@@ -186,6 +198,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let right = invite(peer)?;
             pair(profile, &right, "")?;
             pair(peer, &left, "")?;
+        }
+        #[cfg(target_os = "macos")]
+        [mode, archive, version, digest] if mode == "--verify-macos-update" => {
+            typlo_rust::unix_update::verify_package(Path::new(archive), version, digest)?
         }
         #[cfg(windows)]
         [mode, archive, version, digest] if mode == "--verify-update-package" => {
