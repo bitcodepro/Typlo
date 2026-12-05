@@ -543,7 +543,7 @@ pub fn open_history(profile: &Path) -> io::Result<std::process::Child> {
 }
 
 fn open_history_at(profile: &Path, origin: Option<[u32; 2]>) -> io::Result<std::process::Child> {
-    std::process::Command::new(std::env::current_exe()?.with_file_name("typlo-settings"))
+    std::process::Command::new(crate::jobs::gui()?)
         .arg("--history")
         .arg(profile)
         .args(origin.unwrap_or_default().map(|value| value.to_string()))

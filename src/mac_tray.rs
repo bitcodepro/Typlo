@@ -7,7 +7,7 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
-    NSMenu, NSMenuItem, NSStatusBar, NSStatusItem,
+    NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem,
 };
 use objc2_foundation::{NSObject, NSPoint, NSString, ns_string};
 use std::{
@@ -61,7 +61,7 @@ define_class!(
             let state = self.ivars();
             let mut settings = state.settings.borrow_mut();
             if settings.as_mut().is_none_or(|child| !matches!(child.try_wait(), Ok(None))) {
-                match crate::jobs::gui().and_then(|exe| Command::new(exe).arg("--profile").arg(&state.profile).spawn()) {
+                match crate::jobs::gui().and_then(|exe| Command::new(exe).arg(if cfg!(feature = "gui") { "--settings" } else { "--profile" }).arg(&state.profile).spawn()) {
                     Ok(child) => *settings = Some(child),
                     Err(error) => eprintln!("Typlo settings: {error}"),
                 }
@@ -106,7 +106,16 @@ impl Tray {
         let bar = NSStatusBar::systemStatusBar();
         let item = bar.statusItemWithLength(-1.0);
         if let Some(button) = item.button(main) {
-            button.setTitle(ns_string!("Typlo"));
+            button.setToolTip(Some(ns_string!("Typlo")));
+            if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                ns_string!("keyboard"),
+                Some(ns_string!("Typlo")),
+            ) {
+                image.setTemplate(true);
+                button.setImage(Some(&image));
+            } else {
+                button.setTitle(ns_string!("Typlo"));
+            }
         }
         let state = MenuState {
             profile: profile.to_owned(),

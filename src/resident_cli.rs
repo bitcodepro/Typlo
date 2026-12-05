@@ -8,9 +8,26 @@ use typlo_rust::{
     layout::{self, Language},
 };
 
+#[cfg(all(target_os = "macos", feature = "gui"))]
+#[path = "bin/typlo-settings.rs"]
+mod settings;
+
 pub fn main() {
+    #[cfg(all(target_os = "macos", feature = "gui"))]
+    if mac_gui_requested() {
+        if let Err(error) = settings::main() {
+            typlo_rust::runtime_error!("Typlo Settings: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if let Err(error) = run() {
         typlo_rust::runtime_error!("Typlo Rust: {error}");
+        #[cfg(all(target_os = "macos", feature = "gui"))]
+        if env::args_os().len() == 1 && error.to_string() == "Allow Typlo in macOS Accessibility settings" {
+            mac_accessibility_alert();
+        }
         #[cfg(windows)]
         if env::args().len() == 1
             && !error
@@ -20,6 +37,37 @@ pub fn main() {
             typlo_rust::windows::report_startup_failure(&config::profile(), &error);
         }
         std::process::exit(1);
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "gui"))]
+fn mac_gui_requested() -> bool {
+    let mut args = env::args_os().skip(1);
+    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--history") => args.next().is_some(),
+        Some(
+            "--settings" | "--shortcuts" | "--tools" | "--dictionary" | "--open-updates"
+            | "--selection-tools" | "--layout-choice-preview" | "--spelling-review",
+        ) => true,
+        _ => false,
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "gui"))]
+fn mac_accessibility_alert() {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSAlert, NSApplication};
+    use objc2_foundation::ns_string;
+
+    if let Some(main) = MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(main);
+        let alert = NSAlert::new(main);
+        alert.setMessageText(ns_string!("Typlo needs permission to control your Mac"));
+        alert.setInformativeText(ns_string!(
+            "In System Settings → Privacy & Security, add Typlo.app to Accessibility (called Device Control and Data Access on some macOS versions), then reopen Typlo."
+        ));
+        app.activate();
+        alert.runModal();
     }
 }
 
@@ -91,6 +139,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         [] => {
             let profile = config::profile();
+            #[cfg(target_os = "macos")]
+            if let Err(error) = typlo_rust::unix_desktop::migrate_bundled_autostart(&profile) {
+                typlo_rust::runtime_error!("Typlo autostart migration: {error}");
+            }
             if !typlo_rust::unix_update::launch_installed(&profile)? {
                 desktop::run(&profile)?;
             }

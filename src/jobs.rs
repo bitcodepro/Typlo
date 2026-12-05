@@ -109,7 +109,11 @@ impl<T> Drop for Task<T> {
 }
 
 pub(crate) fn gui() -> io::Result<std::path::PathBuf> {
-    Ok(std::env::current_exe()?.with_file_name(if cfg!(windows) {
+    let executable = std::env::current_exe()?;
+    if cfg!(all(target_os = "macos", feature = "gui")) {
+        return Ok(executable);
+    }
+    Ok(executable.with_file_name(if cfg!(windows) {
         "typlo-settings.exe"
     } else {
         "typlo-settings"
