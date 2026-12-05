@@ -39,7 +39,7 @@ jobs:
               | select(.version >= [0,1,28])
               | . as $release
               | select(any(.assets[]; .name == "typlo-win-x64.zip" and .state == "uploaded"))
-              | select(all(.assets[]; .name != ("typlo-macos-arm64-" + $release.tag_name + ".tar.gz")))
+              | select(all(.assets[]; .name != ("typlo-macos-arm64-" + $release.tag_name + ".tar.gz") or .state != "uploaded"))
             ) | sort_by(.version) | first // empty')
           if [[ -z "$release" ]]; then
             echo "All published Windows releases from v0.1.28 onward have a Mac archive."
@@ -122,6 +122,22 @@ jobs:
             exit 0
           fi
           digest="sha256:$(sha256sum "$archive" | cut -d' ' -f1)"
+          existing=$(jq -c --arg name "$archive" '[.assets[] | select(.name == $name)]' <<< "$release")
+          if [[ "$existing" != '[]' ]]; then
+            # GitHub can leave an empty starter asset after an upload fails.
+            starter_id=$(jq -er '
+              select(length == 1 and .[0].state == "starter" and .[0].size == 0)
+              | .[0].id | select(type == "number")
+            ' <<< "$existing") || {
+              echo "Refusing to replace an unexpected asset with the Mac archive name."
+              exit 1
+            }
+            endpoint="repos/$GITHUB_REPOSITORY/releases/assets/$starter_id"
+            gh api "$endpoint" | jq -e --arg name "$archive" '
+              .name == $name and .state == "starter" and .size == 0
+            ' > /dev/null
+            gh api --method DELETE "$endpoint"
+          fi
           gh release upload "$RELEASE_TAG" "$archive" --repo "$GITHUB_REPOSITORY"
           actual=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" |
             jq -r --arg name "$archive" '.[] | select(.name == $name and .state == "uploaded") | .digest')
