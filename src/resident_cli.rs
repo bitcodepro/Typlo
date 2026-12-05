@@ -139,6 +139,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         [] => {
             let profile = config::profile();
+            #[cfg(target_os = "macos")]
+            if let Err(error) = typlo_rust::unix_desktop::migrate_bundled_autostart(&profile) {
+                typlo_rust::runtime_error!("Typlo autostart migration: {error}");
+            }
             if !typlo_rust::unix_update::launch_installed(&profile)? {
                 desktop::run(&profile)?;
             }
