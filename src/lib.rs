@@ -88,12 +88,22 @@ fn restore_edit_origin(origin: usize) -> std::io::Result<()> {
     linux::focus_window(u32::try_from(origin).map_err(|_| error())?)?;
     #[cfg(target_os = "macos")]
     {
-        use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+        use objc2::MainThreadMarker;
+        use objc2_app_kit::{NSApplication, NSApplicationActivationOptions, NSRunningApplication};
         let application = NSRunningApplication::runningApplicationWithProcessIdentifier(
             i32::try_from(origin).map_err(|_| error())?,
         )
         .ok_or_else(error)?;
-        if !application.activateWithOptions(NSApplicationActivationOptions::empty()) {
+        let options = NSApplicationActivationOptions::empty();
+        let activated = if let Some(main) = MainThreadMarker::new() {
+            let current = NSRunningApplication::currentApplication();
+            NSApplication::sharedApplication(main).yieldActivationToApplication(&application);
+            application.activateFromApplication_options(&current, options)
+                || application.activateWithOptions(options)
+        } else {
+            application.activateWithOptions(options)
+        };
+        if !activated {
             return Err(error());
         }
     }

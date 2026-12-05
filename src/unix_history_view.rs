@@ -69,6 +69,8 @@ pub fn run(profile: PathBuf, origin: Option<[u32; 2]>) -> Result<(), Box<dyn std
                 clipboard,
                 commands,
                 origin,
+                #[cfg(target_os = "macos")]
+                paste_result: None,
                 move_up,
                 entries: Vec::new(),
                 viewer: None,
@@ -98,6 +100,8 @@ struct View {
     clipboard: arboard::Clipboard,
     commands: mpsc::Receiver<Option<[u32; 2]>>,
     origin: Option<[u32; 2]>,
+    #[cfg(target_os = "macos")]
+    paste_result: Option<(i64, mpsc::Receiver<io::Result<()>>)>,
     move_up: bool,
     entries: Vec<Entry>,
     viewer: Option<Viewer>,
@@ -134,6 +138,45 @@ enum Action {
     Ocr(i64),
 }
 
+fn consume_paste_digit(input: &mut egui::InputState, digit: egui::Key) -> bool {
+    use crate::appearance::consume_shortcut_key;
+    use egui::Modifiers;
+
+    consume_shortcut_key(input, Modifiers::CTRL, digit)
+        || (cfg!(target_os = "macos") && consume_shortcut_key(input, Modifiers::COMMAND, digit))
+}
+
+#[cfg(target_os = "macos")]
+#[cfg(test)]
+#[test]
+fn mac_history_paste_digits_accept_control_and_command_only() {
+    use egui::{Event, Key, Modifiers};
+    for (key, modifiers, expected) in [
+        (Key::Num1, Modifiers::CTRL, true),
+        (Key::Num2, Modifiers::MAC_CMD | Modifiers::COMMAND, true),
+        (Key::Num2, Modifiers::NONE, false),
+        (Key::Num1, Modifiers::CTRL | Modifiers::SHIFT, false),
+    ] {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            events: vec![Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            assert_eq!(
+                ui.input_mut(|input| consume_paste_digit(input, key)),
+                expected
+            );
+        });
+    }
+}
+
 impl View {
     fn write_clipboard(&mut self, id: i64, plain: bool) -> io::Result<()> {
         let value = self.store.load(id)?.ok_or_else(|| {
@@ -161,13 +204,23 @@ impl View {
     }
 
     fn paste(&mut self, id: i64, plain: bool, ui: &egui::Ui) -> io::Result<bool> {
+        #[cfg(target_os = "macos")]
+        if self.paste_result.is_some() {
+            return Ok(true);
+        }
         self.write_clipboard(id, plain)?;
         #[cfg(target_os = "macos")]
         if let Some([_, pid]) = self.origin.filter(|[_, pid]| *pid != std::process::id()) {
-            crate::macos::paste_history(pid)?;
-            self.origin = None;
-            self.store.touch(id, self.move_up)?;
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            crate::restore_edit_origin(pid as usize)?;
+            let (send, receive) = mpsc::channel();
+            let ctx = ui.ctx().clone();
+            std::thread::Builder::new()
+                .name("typlo-history-paste".into())
+                .spawn(move || {
+                    let _ = send.send(crate::macos::paste_history(pid));
+                    ctx.request_repaint();
+                })?;
+            self.paste_result = Some((id, receive));
             return Ok(true);
         }
         #[cfg(target_os = "linux")]
@@ -201,6 +254,33 @@ impl View {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "macos")]
+        if let Some((id, receive)) = &self.paste_result {
+            let result = match receive.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(io::Error::other("Paste worker stopped")))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                let id = *id;
+                self.paste_result = None;
+                match result {
+                    Ok(()) => {
+                        self.origin = None;
+                        let _ = self.store.touch(id, self.move_up);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(error) => {
+                        self.status = format!(
+                            "Could not paste into the original app: {error}. The item is on the clipboard."
+                        );
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                }
+            }
+        }
         if let Some(search) = &self.search
             && let Ok(result) = search.try_recv()
         {
@@ -534,7 +614,8 @@ impl eframe::App for View {
                         .into_iter()
                         .zip(&self.entries)
                         .find_map(|(digit, item)| {
-                            key(M::CTRL, digit).then_some(Action::Paste(item.id, false))
+                            ui.input_mut(|input| consume_paste_digit(input, digit))
+                                .then_some(Action::Paste(item.id, false))
                         })
                     };
                     #[cfg(target_os = "linux")]
@@ -576,13 +657,9 @@ impl eframe::App for View {
                             if row.double_clicked() {
                                 operation = Some(Action::Paste(entry.id, false));
                             }
-                            if self.selected == index || row.hovered() {
-                                let color = if self.selected == index {
-                                    ui.visuals().selection.bg_fill
-                                } else {
-                                    ui.visuals().widgets.hovered.bg_fill
-                                };
-                                ui.painter().rect_filled(rect, 8, color);
+                            if self.selected == index {
+                                ui.painter()
+                                    .rect_filled(rect, 8, ui.visuals().selection.bg_fill);
                             }
                             let left = rect.left() + 8.;
                             let top = rect.top() + 7.;
@@ -617,7 +694,10 @@ impl eframe::App for View {
                                 egui::pos2(left + 28., top),
                                 egui::pos2(rect.right() - 27., rect.bottom() - 2.),
                             );
-                            ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
+                            {
+                                let mut ui = ui.new_child(
+                                    egui::UiBuilder::new().id_salt(entry.id).max_rect(content),
+                                );
                                 ui.set_clip_rect(ui.clip_rect().intersect(content));
                                 if entry.kind == 2 {
                                     self.thumbnail(entry.id, ui.ctx());
@@ -626,7 +706,7 @@ impl eframe::App for View {
                                             egui::Frame::new()
                                                 .stroke(border)
                                                 .corner_radius(6)
-                                                .show(ui, |ui| {
+                                                .show(&mut ui, |ui| {
                                                     ui.add(
                                                         egui::Image::new(image)
                                                             .max_height(110.)
@@ -672,7 +752,7 @@ impl eframe::App for View {
                                     layout.wrap.max_rows = 4;
                                     ui.label(layout);
                                 }
-                            });
+                            }
                             row.context_menu(|ui| {
                                 let mut command = |label, shortcut, action| {
                                     if ui

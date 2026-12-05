@@ -83,6 +83,7 @@ unsafe extern "C" {
     fn CGEventSetIntegerValueField(event: Raw, field: u32, value: i64);
     fn CGEventPost(location: u32, event: Raw);
     fn CGEventPostToPid(pid: i32, event: Raw);
+    fn CGPreflightPostEventAccess() -> bool;
     fn CGEventTapPostEvent(proxy: Raw, event: Raw);
     fn CGEventKeyboardGetUnicodeString(
         event: Raw,
@@ -92,7 +93,18 @@ unsafe extern "C" {
     );
 }
 
+#[cfg(feature = "gui")]
+pub(super) fn paste_modifiers_released() -> bool {
+    (unsafe { CGEventSourceFlagsState(0) }) & MODIFIER_FLAGS == 0
+}
+
 pub(super) fn paste_to(pid: i32) -> io::Result<()> {
+    if !unsafe { CGPreflightPostEventAccess() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Allow Typlo in macOS Accessibility settings to send Paste",
+        ));
+    }
     const V: u16 = 9;
     const COMMAND: u64 = 1 << 20;
     let down = Cf::take(unsafe { CGEventCreateKeyboardEvent(NULL, V, true) })?;
