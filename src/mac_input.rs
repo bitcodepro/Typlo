@@ -73,6 +73,7 @@ unsafe extern "C" {
         context: *mut c_void,
     ) -> Raw;
     fn CGEventTapEnable(tap: Raw, enable: bool);
+    fn CGEventTapIsEnabled(tap: Raw) -> bool;
     fn CGEventGetFlags(event: Raw) -> u64;
     fn CGEventGetIntegerValueField(event: Raw, field: u32) -> i64;
     fn CGEventSourceFlagsState(state: i32) -> u64;
@@ -413,21 +414,37 @@ pub(super) fn run(
     let source = Cf::take(unsafe { CFMachPortCreateRunLoopSource(NULL, port.get(), 0) })?;
     crate::unix_clipboard::start(profile)?;
     let profile = profile.to_owned();
+    let (started, startup) = mpsc::channel();
     let worker = std::thread::Builder::new()
         .name("typlo-macos-input".into())
         .spawn(move || {
-            if let Err(error) = process(
-                profile, settings, bindings, revision, receiver, history, shutdown,
-            ) {
+            let mut started = Some(started);
+            let result = process(
+                profile,
+                settings,
+                bindings,
+                revision,
+                receiver,
+                history,
+                shutdown,
+                &mut started,
+            );
+            if let Err(error) = &result {
                 eprintln!("Typlo macOS: {error}");
+                if started.is_none() {
+                    let _ = post_control(QUIT_TAG);
+                }
             }
+            result
         })?;
     let run_loop = unsafe { CFRunLoopGetCurrent() };
     unsafe {
         CFRunLoopAddSource(run_loop, source.get(), kCFRunLoopCommonModes);
         CGEventTapEnable(port.get(), true);
     }
-    let ready_result = ready.map_or(Ok(()), |path| std::fs::write(path, b"ready"));
+    let ready_result = confirm_keyboard_startup(&startup, ready, || unsafe {
+        CGEventTapIsEnabled(port.get())
+    });
     if ready_result.is_ok() {
         tray.run();
     }
@@ -436,10 +453,34 @@ pub(super) fn run(
         CFRunLoopRemoveSource(run_loop, source.get(), kCFRunLoopCommonModes);
     }
     drop(context);
-    let _ = worker.join();
-    ready_result
+    ready_result?;
+    worker
+        .join()
+        .map_err(|_| io::Error::other("Typlo keyboard worker panicked"))?
 }
 
+fn confirm_keyboard_startup(
+    startup: &mpsc::Receiver<()>,
+    ready: Option<&Path>,
+    tap_enabled: impl FnOnce() -> bool,
+) -> io::Result<()> {
+    startup
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|error| {
+            io::Error::other(format!("Typlo keyboard worker did not initialize: {error}"))
+        })?;
+    if !tap_enabled() {
+        return Err(io::Error::other(
+            "Typlo keyboard event tap did not become active",
+        ));
+    }
+    ready.map_or(Ok(()), |path| std::fs::write(path, b"ready"))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The worker receives its own startup channel"
+)]
 fn process(
     profile: PathBuf,
     mut settings: config::Config,
@@ -448,6 +489,7 @@ fn process(
     receiver: mpsc::Receiver<Message>,
     history: super::tray::HistoryWindow,
     shutdown: crate::unix_desktop::Shutdown,
+    started: &mut Option<mpsc::Sender<()>>,
 ) -> io::Result<()> {
     let dictionary = crate::dictionary::Dictionary::new(&profile);
     let mut stored = dictionary.read_settings()?;
@@ -476,6 +518,11 @@ fn process(
         })
     };
     let mut snippets = Snippets::compile_for(&settings.snippets, &groups()?)?;
+    started
+        .take()
+        .expect("keyboard worker sends readiness once")
+        .send(())
+        .map_err(|_| io::Error::other("Typlo startup was cancelled"))?;
     let mut vocabulary = None;
     loop {
         if shutdown.requested() {
@@ -1083,4 +1130,24 @@ fn execute(
         keyboard.select(language)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn readiness_requires_both_worker_startup_and_active_event_tap() {
+    let scratch = tempfile::tempdir().unwrap();
+    let marker = scratch.path().join("ready");
+    let (started, startup) = mpsc::channel();
+    drop(started);
+    assert!(confirm_keyboard_startup(&startup, Some(&marker), || true).is_err());
+    assert!(!marker.exists());
+
+    let (started, startup) = mpsc::channel();
+    started.send(()).unwrap();
+    assert!(confirm_keyboard_startup(&startup, Some(&marker), || false).is_err());
+    assert!(!marker.exists());
+
+    started.send(()).unwrap();
+    confirm_keyboard_startup(&startup, Some(&marker), || true).unwrap();
+    assert_eq!(std::fs::read(&marker).unwrap(), b"ready");
 }
