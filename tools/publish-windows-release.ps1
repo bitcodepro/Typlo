@@ -40,7 +40,16 @@ if ($existing.Count) {
         # A rebuild can have different ZIP timestamps. Validate the original assets instead.
         $temporary = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
         [void](New-Item -ItemType Directory $temporary)
-        [void](Invoke-GitHub @('release', 'download', $tag, '--repo', $Repository, '--dir', $temporary))
+        $download = @('release', 'download', $tag, '--repo', $Repository, '--dir', $temporary)
+        [void](Invoke-GitHub ($download + @('--pattern', 'release-manifest.json')))
+        $descriptorPath = Join-Path $temporary 'release-manifest.json'
+        if ((Get-Item -LiteralPath $descriptorPath).Length -gt 65536) { throw 'Oversized release manifest' }
+        $descriptor = Get-Content -LiteralPath $descriptorPath -Raw | ConvertFrom-Json
+        $patterns = @()
+        foreach ($name in (Get-ValidatedWindowsAssetNames $descriptor $tagCommit $version -AllowLegacy)) {
+            $patterns += @('--pattern', $name)
+        }
+        [void](Invoke-GitHub ($download + $patterns))
         $original = Read-ReleaseManifest -Directory $temporary -Commit $tagCommit -Version $version -AllowLegacy
         $digest = (Get-FileHash "$temporary/release-manifest.json" -Algorithm SHA256).Hash.ToLowerInvariant()
         Test-UploadedAssets -Assets $release.assets -Manifest $original -ManifestDigest $digest -AllowMacArchive
