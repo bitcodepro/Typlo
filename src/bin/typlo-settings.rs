@@ -872,7 +872,14 @@ impl Workspace {
                 self.conversion_options(ui);
             }
             SettingsTab::Shortcuts => {
-                heading(ui, tr("shortcuts.global", "Global shortcuts"));
+                heading(
+                    ui,
+                    if cfg!(target_os = "macos") {
+                        tr("rust.shortcuts.global", "Global shortcuts")
+                    } else {
+                        tr("shortcuts.global", "Global shortcuts")
+                    },
+                );
                 self.hotkeys(ui);
                 if ui
                     .button(tr("rust.tabs.shortcutReference", "Shortcut reference"))
@@ -1320,30 +1327,28 @@ impl Workspace {
     }
 
     fn hotkeys(&mut self, ui: &mut Ui) {
-        use typlo_rust::hotkeys::Action;
         for (action, shortcut) in self.settings.hotkeys.entries_mut() {
-            if !cfg!(windows)
-                && matches!(
-                    action,
-                    Action::SnippetMenu | Action::ClearDrawing | Action::ClipboardImages
-                )
+            if !action.available()
+                || (!cfg!(target_os = "macos")
+                    && matches!(
+                        action,
+                        typlo_rust::hotkeys::Action::CaptureCopy
+                            | typlo_rust::hotkeys::Action::CaptureFile
+                            | typlo_rust::hotkeys::Action::CaptureEdit
+                            | typlo_rust::hotkeys::Action::History
+                            | typlo_rust::hotkeys::Action::ClipboardImages
+                    ))
             {
                 continue;
             }
-            if matches!(
-                action,
-                Action::CaptureCopy
-                    | Action::CaptureFile
-                    | Action::CaptureEdit
-                    | Action::History
-                    | Action::ClipboardImages
-            ) {
-                continue;
-            }
-            if matches!(
-                action,
-                Action::English | Action::Russian | Action::Ukrainian
-            ) && shortcut.is_empty()
+            if !cfg!(target_os = "macos")
+                && matches!(
+                    action,
+                    typlo_rust::hotkeys::Action::English
+                        | typlo_rust::hotkeys::Action::Russian
+                        | typlo_rust::hotkeys::Action::Ukrainian
+                )
+                && shortcut.is_empty()
             {
                 continue;
             }
@@ -1377,24 +1382,24 @@ impl Workspace {
     }
 
     fn shortcuts(&mut self, ui: &mut Ui) {
-        heading(ui, tr("shortcuts.global", "Global shortcuts"));
+        heading(
+            ui,
+            if cfg!(target_os = "macos") {
+                tr("rust.shortcuts.global", "Global shortcuts")
+            } else {
+                tr("shortcuts.global", "Global shortcuts")
+            },
+        );
         for (action, shortcut) in self.settings.hotkeys.entries_mut() {
-            if !cfg!(windows)
-                && matches!(
-                    action,
-                    typlo_rust::hotkeys::Action::SnippetMenu
-                        | typlo_rust::hotkeys::Action::ClearDrawing
-                        | typlo_rust::hotkeys::Action::ClipboardImages
-                )
-            {
+            if !action.available() {
                 continue;
             }
             let label = if shortcut.is_empty() {
-                tr("hotkey.off", "Off")
+                tr("hotkey.off", "Off").to_owned()
             } else {
-                shortcut.as_str()
+                typlo_rust::hotkeys::Chord::display(shortcut)
             };
-            shortcut_row(ui, label, action.label());
+            shortcut_row(ui, &label, action.label());
         }
         #[cfg(windows)]
         {
@@ -1419,12 +1424,15 @@ impl Workspace {
                 .iter()
                 .find(|setting| setting.layout == layout && !setting.hotkey.is_empty())
                 .map_or(tr("hotkey.off", "Off"), |setting| setting.hotkey.as_str());
-            shortcut_row(ui, shortcut, &label);
+            shortcut_row(ui, &typlo_rust::hotkeys::Chord::display(shortcut), &label);
         }
         if !self.settings.hotkeys.history.is_empty() {
             shortcut_row(
                 ui,
-                &format!("{} ×2", self.settings.hotkeys.history),
+                &format!(
+                    "{} ×2",
+                    typlo_rust::hotkeys::Chord::display(&self.settings.hotkeys.history)
+                ),
                 tr("shortcuts.previous", "Paste previous clipboard item"),
             );
         }
@@ -1481,6 +1489,7 @@ impl Workspace {
             ),
             ("Ctrl+1 … Ctrl+9", tr("shortcuts.quick", "Paste by number")),
             ("Ctrl+O", tr("history.ctx.view", "View…")),
+            #[cfg(not(target_os = "macos"))]
             ("Ctrl+T", tr("history.ctx.ocr", "Copy text from image")),
             ("Ctrl+P", tr("history.ctx.pin", "Pin")),
             ("Del", tr("history.ctx.delete", "Delete")),
@@ -2537,6 +2546,11 @@ fn edit_hotkey(ui: &mut Ui, id: impl std::hash::Hash, shortcut: &mut String) -> 
         };
         #[cfg(not(windows))]
         let system = false;
+        #[cfg(target_os = "macos")]
+        let function = objc2_app_kit::NSEvent::modifierFlags_class()
+            .contains(objc2_app_kit::NSEventModifierFlags::Function);
+        #[cfg(not(target_os = "macos"))]
+        let function = false;
         use egui::Key;
         if let Some((key, mods)) = ui.input(|input| {
             input.events.iter().find_map(|event| {
@@ -2567,6 +2581,14 @@ fn edit_hotkey(ui: &mut Ui, id: impl std::hash::Hash, shortcut: &mut String) -> 
                     (mods.alt, "Alt+"),
                     (mods.shift, "Shift+"),
                     (mods.mac_cmd || system, "Win+"),
+                    (
+                        function
+                            && !key
+                                .name()
+                                .strip_prefix('F')
+                                .is_some_and(|number| number.parse::<u8>().is_ok()),
+                        "Fn+",
+                    ),
                 ] {
                     if pressed {
                         value.push_str(label);
@@ -2590,6 +2612,7 @@ fn edit_hotkey(ui: &mut Ui, id: impl std::hash::Hash, shortcut: &mut String) -> 
                 && !input.modifiers.alt
                 && !input.modifiers.mac_cmd
                 && !system
+                && !function
         });
         if pair {
             ui.data_mut(|data| data.insert_temp(id, true));
@@ -2606,11 +2629,14 @@ fn edit_hotkey(ui: &mut Ui, id: impl std::hash::Hash, shortcut: &mut String) -> 
     } else {
         ui.data_mut(|data| data.remove_temp::<bool>(id));
     }
-    let mut display = if focused {
-        tr("hotkey.placeholder", "Press a shortcut…")
+    let label = if focused {
+        tr("hotkey.placeholder", "Press a shortcut…").to_owned()
+    } else if cfg!(target_os = "macos") && shortcut.is_empty() {
+        tr("hotkey.off", "Off").to_owned()
     } else {
-        shortcut.as_str()
+        typlo_rust::hotkeys::Chord::display(shortcut)
     };
+    let mut display = label.as_str();
     let visuals = ui.visuals();
     let inactive = &visuals.widgets.inactive;
     let frame = Frame::new()

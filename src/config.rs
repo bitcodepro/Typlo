@@ -93,6 +93,21 @@ impl Default for ApplicationRule {
 }
 
 impl Config {
+    fn migrate_mac_screenshot_shortcut(&mut self) {
+        if !Chord::parse(&self.hotkeys.capture_copy).is_some_and(Chord::screen_capture) {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.hotkeys.capture_copy, "Fn+Shift+S".into());
+        if self
+            .hotkeys
+            .bindings()
+            .and_then(|bindings| self.direct_bindings(&bindings))
+            .is_err()
+        {
+            self.hotkeys.capture_copy = previous;
+        }
+    }
+
     pub(crate) fn direct_bindings(
         &self,
         other: &[(Action, Chord)],
@@ -330,7 +345,10 @@ fn read_saved(directory: &Path) -> io::Result<Option<(Config, Vec<u8>)>> {
         .unwrap_or_else(|| fs::read(directory.join("settings.json")))
     {
         Ok(data) => {
-            let settings = serde_json::from_slice(&data).map_err(io::Error::other)?;
+            let mut settings: Config = serde_json::from_slice(&data).map_err(io::Error::other)?;
+            if cfg!(target_os = "macos") {
+                settings.migrate_mac_screenshot_shortcut();
+            }
             Ok(Some((settings, data)))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -628,6 +646,23 @@ fn has_duplicates(cycle: &[Language]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn migrates_only_the_old_mac_screenshot_default_when_fn_is_available() {
+        let mut settings = Config::default();
+        settings.hotkeys.capture_copy = "Shift+Win+S".into();
+        settings.migrate_mac_screenshot_shortcut();
+        assert_eq!(settings.hotkeys.capture_copy, "Fn+Shift+S");
+        settings.hotkeys.capture_copy = "Win+Shift+A".into();
+        settings.migrate_mac_screenshot_shortcut();
+        assert_eq!(settings.hotkeys.capture_copy, "Win+Shift+A");
+        settings.hotkeys.capture_copy = "Win+Shift+S".into();
+        settings.hotkeys.history = "Fn+Shift+S".into();
+        settings.migrate_mac_screenshot_shortcut();
+        assert_eq!(settings.hotkeys.capture_copy, "Win+Shift+S");
+        assert!(settings.hotkeys.bindings().is_ok());
+    }
 
     #[cfg(windows)]
     #[test]

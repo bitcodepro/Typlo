@@ -94,6 +94,14 @@ pub enum Action {
 }
 
 impl Action {
+    pub fn available(self) -> bool {
+        cfg!(windows)
+            || !matches!(
+                self,
+                Self::SnippetMenu | Self::ClearDrawing | Self::ClipboardImages
+            )
+    }
+
     pub fn label(self) -> &'static str {
         use crate::locale::text as tr;
         match self {
@@ -165,7 +173,12 @@ impl Default for Hotkeys {
             ukrainian: String::new(),
             spelling: "Ctrl+Shift+L".into(),
             spelling_review: "Ctrl+Shift+P".into(),
-            capture_copy: "Win+Shift+S".into(),
+            capture_copy: if cfg!(target_os = "macos") {
+                "Fn+Shift+S"
+            } else {
+                "Win+Shift+S"
+            }
+            .into(),
             capture_file: "Ctrl+Alt+Shift+F".into(),
             capture_edit: "Ctrl+Shift+[".into(),
             history: "Ctrl+Shift+V".into(),
@@ -247,12 +260,16 @@ impl Hotkeys {
             (Action::SnippetMenu, &self.snippet_menu),
             (Action::ClearDrawing, &self.clear_drawing),
         ] {
-            if shortcut.trim().is_empty() {
+            if (cfg!(target_os = "macos") && !action.available()) || shortcut.trim().is_empty() {
                 continue;
             }
             let chord = Chord::parse(shortcut)
                 .filter(|chord| chord.key != 0 || action == Action::Switch)
-                .filter(|chord| !chord.screen_capture() || action == Action::CaptureCopy)
+                .filter(|chord| {
+                    cfg!(target_os = "macos")
+                        || !chord.screen_capture()
+                        || action == Action::CaptureCopy
+                })
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -284,12 +301,29 @@ pub struct Chord {
 }
 
 impl Chord {
+    pub const FN: u32 = 16;
+
+    pub fn display(input: &str) -> String {
+        if !cfg!(target_os = "macos") {
+            return input.to_owned();
+        }
+        input
+            .split('+')
+            .map(|key| match key.trim().to_ascii_uppercase().as_str() {
+                "WIN" | "COMMAND" | "CMD" => "Command",
+                "ALT" | "OPTION" => "Option",
+                _ => key,
+            })
+            .collect::<Vec<_>>()
+            .join("+")
+    }
+
     pub fn screen_capture(self) -> bool {
         self.modifiers == 12 && self.key == u32::from(b'S')
     }
 
     pub fn intercepted(self) -> bool {
-        self.key == 0 || self.screen_capture()
+        self.key == 0 || (!cfg!(target_os = "macos") && self.screen_capture())
     }
 
     pub fn parse(input: &str) -> Option<Self> {
@@ -301,9 +335,15 @@ impl Chord {
         {
             let bit = match part.as_str() {
                 "ALT" => 1,
+                #[cfg(target_os = "macos")]
+                "OPTION" => 1,
                 "CTRL" | "CONTROL" => 2,
                 "SHIFT" => 4,
                 "WIN" => 8,
+                #[cfg(target_os = "macos")]
+                "COMMAND" | "CMD" => 8,
+                #[cfg(target_os = "macos")]
+                "FN" => Self::FN,
                 _ => {
                     if key.is_some() {
                         return None;
@@ -364,6 +404,31 @@ fn virtual_key(name: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_default_uses_the_platform_key() {
+        let expected = if cfg!(target_os = "macos") {
+            "Fn+Shift+S"
+        } else {
+            "Win+Shift+S"
+        };
+        let settings = Hotkeys::default();
+        assert_eq!(settings.capture_copy, expected);
+        let chord = Chord::parse(expected).unwrap();
+        assert_eq!(chord.screen_capture(), !cfg!(target_os = "macos"));
+        assert!(
+            settings
+                .bindings()
+                .unwrap()
+                .contains(&(Action::CaptureCopy, chord))
+        );
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(Chord::display("Win+Alt+Z"), "Command+Option+Z");
+            assert_eq!(Chord::parse("Command+Option+Z"), Chord::parse("Win+Alt+Z"));
+            assert_ne!(Chord::parse("Fn+Shift+S"), Chord::parse("Command+Shift+S"));
+        }
+    }
 
     #[test]
     fn drawing_shortcut_requires_a_modifier_and_an_exact_match() {

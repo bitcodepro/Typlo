@@ -24,7 +24,8 @@ use std::{
 const KEY_DOWN: u32 = 10;
 const KEY_UP: u32 = 11;
 const FLAGS: u32 = 12;
-const MODIFIER_FLAGS: u64 = 0x001e_0000;
+const FUNCTION_FLAG: u64 = 1 << 23;
+const MODIFIER_FLAGS: u64 = 0x001e_0000 | FUNCTION_FLAG;
 const PAIR: u64 = 0x0006_0000;
 const EVENT_TAG: u32 = 42;
 const RELEASE_TAG: i64 = 0x5459_504c_4f45_4449;
@@ -136,25 +137,7 @@ impl Bindings {
         for (action, chord) in commands {
             if action == Action::Switch && chord.key == 0 {
                 output.modifier_cycle = true;
-            } else if matches!(
-                action,
-                Action::Switch
-                    | Action::Convert
-                    | Action::Case
-                    | Action::Transliterate
-                    | Action::English
-                    | Action::Russian
-                    | Action::Ukrainian
-                    | Action::Spelling
-                    | Action::SpellingReview
-                    | Action::Undo
-                    | Action::AddWord
-                    | Action::Choices
-                    | Action::AcceptChoice
-                    | Action::CancelChoice
-                    | Action::History
-                    | Action::Tools
-            ) {
+            } else {
                 output.bind(chord, Operation::Command(action))?;
             }
         }
@@ -169,7 +152,13 @@ impl Bindings {
             return Ok(());
         };
         let mut flags = 0;
-        for (bit, flag) in [(1, 0x80000), (2, 0x40000), (4, 0x20000), (8, 0x100000)] {
+        for (bit, flag) in [
+            (1, 0x80000),
+            (2, 0x40000),
+            (4, 0x20000),
+            (8, 0x100000),
+            (Chord::FN, FUNCTION_FLAG),
+        ] {
             if chord.modifiers & bit != 0 {
                 flags |= flag;
             }
@@ -355,11 +344,18 @@ unsafe extern "C" fn callback(proxy: Raw, kind: u32, event: Raw, context: *mut c
         .revision
         .fetch_add(1, Ordering::AcqRel)
         .wrapping_add(1);
-    let command = state
-        .bindings
-        .try_read()
-        .ok()
-        .and_then(|settings| settings.keys.get(&(key, flags)).copied());
+    let command = state.bindings.try_read().ok().and_then(|settings| {
+        settings
+            .keys
+            .get(&(key, flags))
+            .or_else(|| {
+                (flags & FUNCTION_FLAG != 0
+                    && (0x70..=0x83).any(|function| mac_key(function) == Some(key)))
+                .then(|| settings.keys.get(&(key, flags & !FUNCTION_FLAG)))
+                .flatten()
+            })
+            .copied()
+    });
     if let Some(command) = command
         && state
             .sender
@@ -477,6 +473,54 @@ fn confirm_keyboard_startup(
     ready.map_or(Ok(()), |path| std::fs::write(path, b"ready"))
 }
 
+fn screenshot(action: Action) -> io::Result<std::process::Child> {
+    use std::process::Command;
+    if action == Action::CaptureCopy {
+        return Command::new("/usr/sbin/screencapture")
+            .args(["-i", "-c"])
+            .spawn();
+    }
+    let home =
+        std::env::var_os("HOME").ok_or_else(|| io::Error::other("Home directory unavailable"))?;
+    let folder = PathBuf::from(home).join("Pictures").join("Typlo");
+    if action == Action::CaptureFile {
+        std::fs::create_dir_all(&folder)?;
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos();
+        Command::new("/usr/sbin/screencapture")
+            .args(["-i", "-tjpg"])
+            .arg(folder.join(format!("Typlo-{timestamp:032}.jpg")))
+            .spawn()
+    } else {
+        let mut latest = None;
+        for entry in std::fs::read_dir(folder)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if entry.file_type()?.is_file()
+                && name.to_str().is_some_and(|name| {
+                    name.strip_prefix("Typlo-")
+                        .and_then(|name| name.strip_suffix(".jpg"))
+                        .is_some_and(|timestamp| {
+                            timestamp.len() == 32
+                                && timestamp.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+                })
+                && latest.as_ref().is_none_or(|(previous, _)| &name > previous)
+            {
+                latest = Some((name, entry.path()));
+            }
+        }
+        let (_, path) = latest
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No Typlo screenshot saved"))?;
+        Command::new("/usr/bin/open")
+            .args(["-a", "Preview"])
+            .arg(path)
+            .spawn()
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "The worker receives its own startup channel"
@@ -503,6 +547,7 @@ fn process(
     let mut session = Session::default();
     let mut spelling: Option<SpellingJob> = None;
     let mut tools: Option<ToolJob> = None;
+    let mut capture: Option<std::process::Child> = None;
     let mut last_automatic = None;
     let mut foreground = String::new();
     let mut recent = RecentInput::default();
@@ -525,6 +570,16 @@ fn process(
         .map_err(|_| io::Error::other("Typlo startup was cancelled"))?;
     let mut vocabulary = None;
     loop {
+        if let Some(child) = &mut capture {
+            match child.try_wait() {
+                Ok(None) => {}
+                Ok(Some(_)) => capture = None,
+                Err(error) => {
+                    eprintln!("Typlo screenshot: {error}");
+                    capture = None;
+                }
+            }
+        }
         if shutdown.requested() {
             return post_control(QUIT_TAG);
         }
@@ -584,6 +639,18 @@ fn process(
                 ) && matches!(tools, Some(ToolJob::Choice(_)))
                 {
                     tools = None;
+                }
+                if let Operation::Command(
+                    action @ (Action::CaptureCopy | Action::CaptureFile | Action::CaptureEdit),
+                ) = command
+                {
+                    if capture.is_none() {
+                        match screenshot(action) {
+                            Ok(child) => capture = Some(child),
+                            Err(error) => eprintln!("Typlo screenshot: {error}"),
+                        }
+                    }
+                    continue;
                 }
                 if matches!(command, Operation::Command(Action::History)) {
                     let origin = super::history_origin();
@@ -1150,4 +1217,29 @@ fn readiness_requires_both_worker_startup_and_active_event_tap() {
     started.send(()).unwrap();
     confirm_keyboard_startup(&startup, Some(&marker), || true).unwrap();
     assert_eq!(std::fs::read(&marker).unwrap(), b"ready");
+}
+
+#[cfg(test)]
+#[test]
+fn screenshot_shortcuts_are_bound_to_fn_and_the_native_mac_actions() {
+    let settings = config::Config::default();
+    let bindings = Bindings::new(&settings).unwrap();
+    for (action, shortcut) in [
+        (Action::CaptureCopy, settings.hotkeys.capture_copy),
+        (Action::CaptureFile, settings.hotkeys.capture_file),
+        (Action::CaptureEdit, settings.hotkeys.capture_edit),
+    ] {
+        let chord = Chord::parse(&shortcut).unwrap();
+        let key = mac_key(chord.key).unwrap();
+        assert!(
+            bindings
+                .keys
+                .iter()
+                .any(|(&(native_key, flags), operation)| {
+                    key == native_key
+                        && (action != Action::CaptureCopy || flags == FUNCTION_FLAG | (1 << 17))
+                        && matches!(operation, Operation::Command(command) if *command == action)
+                })
+        );
+    }
 }
