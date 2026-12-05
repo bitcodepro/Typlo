@@ -74,7 +74,11 @@ function Test-ReleaseDescriptor {
     }
 }
 function Test-UploadedAssets {
-    param($Assets, $Manifest, [string]$ManifestDigest)
+    param($Assets, $Manifest, [string]$ManifestDigest, [switch]$AllowMacArchive)
+    if ($AllowMacArchive) {
+        $macArchive = "typlo-macos-arm64-v$($Manifest.version).tar.gz"
+        $Assets = @($Assets | Where-Object { $_.name -cne $macArchive -and $_.name -cne "$macArchive.sha256" })
+    }
     $expected = @($Manifest.assets) + @([pscustomobject]@{ name = 'release-manifest.json'; sha256 = $ManifestDigest })
     if (@($Assets).Count -ne $expected.Count) { throw 'Unexpected uploaded asset count' }
     foreach ($file in $expected) {
