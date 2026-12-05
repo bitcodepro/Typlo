@@ -61,7 +61,7 @@ impl SettingsDiagnostics {
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn main() -> Result<(), Box<dyn std::error::Error>> {
     run().inspect_err(|error| {
         typlo_rust::runtime_log::write("ERROR", format_args!("UI failed: {error}"));
     })

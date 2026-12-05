@@ -67,25 +67,53 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
-      - name: Build macOS ARM64 binaries
+      - name: Build macOS ARM64 application
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
           version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -1)
           test "v$version" = "$RELEASE_TAG"
-          cargo build --locked --release --target aarch64-apple-darwin --features gui --bins
-      - name: Package and verify portable build
+          cargo build --locked --release --target aarch64-apple-darwin --features gui --bin typlo-rust
+      - name: Package and verify Typlo.app
         run: |
           set -euo pipefail
           stage="$(mktemp -d "$RUNNER_TEMP/typlo-macos.XXXXXX")"
           trap 'rm -rf -- "$stage"' EXIT
-          cp target/aarch64-apple-darwin/release/typlo-{rust,settings} "$stage/"
-          cp -R resources README.md LICENSE "$stage/"
-          for binary in "$stage/typlo-rust" "$stage/typlo-settings"; do
-            test "$(lipo -archs "$binary")" = arm64
-            codesign --verify "$binary"
+          app="$stage/Typlo.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp target/aarch64-apple-darwin/release/typlo-rust "$app/Contents/MacOS/Typlo"
+          cp -R resources "$app/Contents/Resources/"
+          ln -s ../Resources/resources "$app/Contents/MacOS/resources"
+          cp README.md LICENSE "$stage/"
+          mkdir "$stage/Typlo.iconset"
+          for n in 16 32 128 256 512; do
+            sips -s format png -z "$n" "$n" assets/Typlo.ico --out "$stage/Typlo.iconset/icon_${n}x${n}.png" >/dev/null
+            double=$((n * 2))
+            sips -s format png -z "$double" "$double" assets/Typlo.ico --out "$stage/Typlo.iconset/icon_${n}x${n}@2x.png" >/dev/null
           done
-          tar -czf "$RUNNER_TEMP/typlo-macos-arm64-$RELEASE_TAG.tar.gz" -C "$stage" .
+          iconutil -c icns "$stage/Typlo.iconset" -o "$app/Contents/Resources/Typlo.icns"
+          rm -r "$stage/Typlo.iconset"
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleIdentifier</key><string>com.bitcodepro.typlo</string>
+            <key>CFBundleName</key><string>Typlo</string>
+            <key>CFBundleExecutable</key><string>Typlo</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${RELEASE_TAG#v}</string>
+            <key>CFBundleVersion</key><string>${RELEASE_TAG#v}</string>
+            <key>CFBundleIconFile</key><string>Typlo.icns</string>
+            <key>LSUIElement</key><true/>
+          </dict></plist>
+          EOF
+          plutil -lint "$app/Contents/Info.plist"
+          test "$(lipo -archs "$app/Contents/MacOS/Typlo")" = arm64
+          test -d "$app/Contents/MacOS/resources/spelling"
+          test "$(find "$app/Contents/MacOS" -type f | wc -l | tr -d ' ')" = 1
+          codesign --force --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          tar -czf "$RUNNER_TEMP/typlo-macos-arm64-$RELEASE_TAG.tar.gz" -C "$stage" Typlo.app README.md LICENSE
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: typlo-macos-arm64-${{ needs.plan.outputs.tag }}
