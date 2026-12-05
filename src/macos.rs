@@ -245,6 +245,24 @@ impl Keyboard {
             .find_map(|(_, name, language)| (*name == source).then_some(*language))
     }
 
+    fn installed_cycle(&self, configured: &[Language]) -> Vec<Language> {
+        let mut cycle = Vec::new();
+        for &wanted in configured {
+            let matching = self.groups.iter().find(|(_, _, installed)| {
+                *installed == wanted
+                    || (!matches!(wanted, Language::Mac { .. })
+                        && wanted.dictionary_index().is_some()
+                        && wanted.dictionary_index() == installed.dictionary_index())
+            });
+            if let Some((_, _, installed)) = matching
+                && !cycle.contains(installed)
+            {
+                cycle.push(*installed);
+            }
+        }
+        cycle
+    }
+
     fn select(&self, language: Language) -> io::Result<()> {
         let (index, _, _) = self
             .groups
@@ -430,18 +448,21 @@ impl AxEditor {
     }
 
     fn process(&self) -> io::Result<String> {
-        let pid = self.pid()?;
-        let mut bytes = [0; 256];
-        let written = unsafe { proc_name(pid, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
-        if written <= 0 {
-            return Ok(String::new());
-        }
-        let end = bytes
-            .iter()
-            .position(|&byte| byte == 0)
-            .unwrap_or(bytes.len());
-        Ok(String::from_utf8_lossy(&bytes[..end]).into_owned())
+        process_name(self.pid()?)
     }
+}
+
+fn process_name(pid: i32) -> io::Result<String> {
+    let mut bytes = [0; 256];
+    let written = unsafe { proc_name(pid, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
+    if written <= 0 {
+        return Ok(String::new());
+    }
+    let end = bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(bytes.len());
+    Ok(String::from_utf8_lossy(&bytes[..end]).into_owned())
 }
 
 impl Editor for AxEditor {
@@ -613,11 +634,15 @@ pub fn run_managed(profile: &Path, ready: Option<&Path>) -> io::Result<()> {
 }
 
 pub(crate) fn frontmost_process() -> io::Result<String> {
-    AxEditor::new()?.process()
+    let app = objc2_app_kit::NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .ok_or_else(|| io::Error::other("No foreground application"))?;
+    process_name(app.processIdentifier())
 }
 
 pub(crate) fn history_origin() -> Option<[u32; 2]> {
-    let pid = u32::try_from(AxEditor::new().ok()?.pid().ok()?).ok()?;
+    let app = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()?;
+    let pid = u32::try_from(app.processIdentifier()).ok()?;
     (pid != 0 && pid != std::process::id()).then_some([pid, pid])
 }
 
@@ -653,4 +678,22 @@ fn unsupported() -> io::Error {
         io::ErrorKind::Unsupported,
         "The current macOS input source or field does not support this operation",
     )
+}
+
+#[cfg(test)]
+#[test]
+fn resolves_default_correction_languages_to_installed_mac_layouts() {
+    let english = Language::mac("com.apple.keylayout.ABC", 0x0409);
+    let russian = Language::mac("com.apple.keylayout.Russian", 0x0419);
+    let keyboard = Keyboard {
+        sources: Cf::string("unused by installed_cycle").unwrap(),
+        groups: vec![
+            (0, "com.apple.keylayout.ABC".into(), english),
+            (1, "com.apple.keylayout.Russian".into(), russian),
+        ],
+    };
+    assert_eq!(
+        keyboard.installed_cycle(&[Language::En, Language::Ru, Language::Uk, russian]),
+        [english, russian],
+    );
 }
