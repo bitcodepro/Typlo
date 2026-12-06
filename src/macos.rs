@@ -20,8 +20,6 @@ use std::{
 mod drawing;
 #[path = "mac_input.rs"]
 mod input;
-#[path = "mac_text_paste.rs"]
-mod text_paste;
 #[path = "mac_tray.rs"]
 mod tray;
 
@@ -559,7 +557,7 @@ impl Editor for AxEditor {
         let events = if writes_selection {
             None
         } else {
-            Some(input::Replacement::new(replacement)?)
+            Some(input::replacement_events(replacement)?)
         };
         let moved = range != expected.selection;
         if self.guard.is_some() {
@@ -578,42 +576,32 @@ impl Editor for AxEditor {
             if moved {
                 self.set_range(&expected.target, range.clone())?;
             }
-            if let Some(replacement_input) = events {
-                // Chromium reports selection changes asynchronously. Wait for that
-                // exact range and confirm the insertion before replaying input.
+            if let Some(events) = events {
                 self.wait_for_edit(&selected, expected)?;
                 let pid = self.pid()?;
                 let mut target_pid = 0;
                 status(unsafe { AXUIElementGetPid(expected.target.get(), &mut target_pid) })?;
-                if target_pid != pid
-                    || self.snapshot()? != selected
-                    || !self.lease.as_ref().is_none_or(input::EditLease::quiet)
-                {
+                if target_pid != pid {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
-                if !input::paste_modifiers_released() {
-                    return Err(io::ErrorKind::Interrupted.into());
+                for event in events {
+                    if self.snapshot()? != selected
+                        || !input::paste_modifiers_released()
+                        || !self.lease.as_ref().is_none_or(input::EditLease::quiet)
+                    {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    let mut after = selected.clone();
+                    after
+                        .document
+                        .splice(selected.selection.clone(), event.text.iter().copied());
+                    let caret = selected.selection.start + event.text.len();
+                    after.selection = caret..caret;
+                    event.post(pid);
+                    self.wait_for_edit(&after, &selected)?;
+                    selected = after;
                 }
-                let (events, pasteboard) = replacement_input.stage()?;
-                if self.snapshot()? != selected
-                    || !input::paste_modifiers_released()
-                    || !self.lease.as_ref().is_none_or(input::EditLease::quiet)
-                {
-                    return Err(io::ErrorKind::Interrupted.into());
-                }
-                if let Some(board) = &pasteboard {
-                    board.verify()?;
-                }
-                input::post_replacement(pid, &events);
-                let mut after = selected.clone();
-                after
-                    .document
-                    .splice(range.clone(), replacement.iter().copied());
-                let caret = range.start + replacement.len();
-                after.selection = caret..caret;
-                let result = self.wait_for_edit(&after, &selected);
-                drop(pasteboard);
-                result
+                Ok(())
             } else {
                 if self.snapshot()? != selected
                     || !self.lease.as_ref().is_none_or(input::EditLease::quiet)

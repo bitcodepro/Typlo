@@ -122,67 +122,95 @@ unsafe extern "C" {
     );
 }
 
-pub(super) struct Replacement {
-    events: [Cf; 2],
-    paste: Option<super::text_paste::Prepared>,
+// Quartz keyboard events carry at most 20 UTF-16 units. Keep scalar
+// boundaries intact and pass line breaks as Unicode, never a Return key.
+fn replacement_chunks(text: &[u16]) -> io::Result<Vec<&[u16]>> {
+    const MAX_UNITS: usize = 20;
+    let replacement = String::from_utf16(text).map_err(io::Error::other)?;
+    if replacement
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
+    {
+        return Err(unsupported());
+    }
+    if text.is_empty() {
+        return Ok(vec![text]);
+    }
+    let mut chunks = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut end = rest.len().min(MAX_UNITS);
+        if (0xd800..=0xdbff).contains(&rest[end - 1]) {
+            end -= 1;
+        }
+        let (chunk, remaining) = rest.split_at(end);
+        chunks.push(chunk);
+        rest = remaining;
+    }
+    Ok(chunks)
 }
 
-impl Replacement {
-    pub(super) fn new(text: &[u16]) -> io::Result<Self> {
-        const SPACE: u16 = 49;
-        const BACKSPACE: u16 = 51;
-        const V: u16 = 9;
-        const COMMAND: u64 = 1 << 20;
-        if !unsafe { CGPreflightPostEventAccess() } {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Allow Typlo to send keystrokes in macOS Accessibility settings",
-            ));
-        }
-        let replacement = String::from_utf16(text).map_err(io::Error::other)?;
-        // A paste keeps line breaks as text. Sending a Return key can submit a form.
-        let needs_paste = text.len() > 20 || replacement.chars().any(char::is_control);
-        let paste = needs_paste
-            .then(|| super::text_paste::Prepared::new(&replacement))
-            .transpose()?;
-        let key = if needs_paste {
-            V
-        } else if text.is_empty() {
-            BACKSPACE
-        } else {
-            SPACE
-        };
-        let down = Cf::take(unsafe { CGEventCreateKeyboardEvent(NULL, key, true) })?;
-        let up = Cf::take(unsafe { CGEventCreateKeyboardEvent(NULL, key, false) })?;
-        for event in [&down, &up] {
-            unsafe {
-                CGEventSetFlags(event.get(), if needs_paste { COMMAND } else { 0 });
-                CGEventSetIntegerValueField(event.get(), EVENT_TAG, REPLACEMENT_TAG);
-                if !needs_paste && !text.is_empty() {
-                    CGEventKeyboardSetUnicodeString(event.get(), text.len(), text.as_ptr());
+pub(super) struct Replacement<'a> {
+    pub(super) text: &'a [u16],
+    events: [Cf; 2],
+}
+
+pub(super) fn replacement_events(text: &[u16]) -> io::Result<Vec<Replacement<'_>>> {
+    const SPACE: u16 = 49;
+    const BACKSPACE: u16 = 51;
+    if !unsafe { CGPreflightPostEventAccess() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Allow Typlo to send keystrokes in macOS Accessibility settings",
+        ));
+    }
+    replacement_chunks(text)?
+        .into_iter()
+        .map(|text| {
+            let key = if text.is_empty() { BACKSPACE } else { SPACE };
+            let down = Cf::take(unsafe { CGEventCreateKeyboardEvent(NULL, key, true) })?;
+            let up = Cf::take(unsafe { CGEventCreateKeyboardEvent(NULL, key, false) })?;
+            for event in [&down, &up] {
+                unsafe {
+                    CGEventSetFlags(event.get(), 0);
+                    CGEventSetIntegerValueField(event.get(), EVENT_TAG, REPLACEMENT_TAG);
+                    if !text.is_empty() {
+                        CGEventKeyboardSetUnicodeString(event.get(), text.len(), text.as_ptr());
+                    }
                 }
             }
-        }
-        Ok(Self {
-            events: [down, up],
-            paste,
+            Ok(Replacement {
+                text,
+                events: [down, up],
+            })
         })
-    }
+        .collect()
+}
 
-    pub(super) fn stage(self) -> io::Result<([Cf; 2], Option<super::text_paste::Staged>)> {
-        Ok((
-            self.events,
-            self.paste
-                .map(super::text_paste::Prepared::stage)
-                .transpose()?,
-        ))
+impl Replacement<'_> {
+    pub(super) fn post(&self, pid: i32) {
+        for event in &self.events {
+            unsafe { CGEventPostToPid(pid, event.get()) };
+        }
     }
 }
 
-pub(super) fn post_replacement(pid: i32, events: &[Cf; 2]) {
-    for event in events {
-        unsafe { CGEventPostToPid(pid, event.get()) };
-    }
+#[cfg(test)]
+#[test]
+fn replacement_chunks_keep_multiline_text_and_surrogate_pairs() {
+    let text: Vec<_> = "0123456789012345678🙂\nsecond line\tmore"
+        .encode_utf16()
+        .collect();
+    let chunks = replacement_chunks(&text).unwrap();
+    assert_eq!(chunks[0].len(), 19);
+    assert!(
+        chunks
+            .iter()
+            .all(|chunk| chunk.len() <= 20 && String::from_utf16(chunk).is_ok())
+    );
+    assert_eq!(chunks.concat(), text);
+    assert!(replacement_chunks(&[0xd800]).is_err());
+    assert_eq!(replacement_chunks(&[]).unwrap(), [&[] as &[u16]]);
 }
 
 pub(super) fn paste_modifiers_released() -> bool {
