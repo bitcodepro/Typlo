@@ -56,6 +56,8 @@ fn mac_gui_requested() -> bool {
             | "--selection-tools"
             | "--layout-choice-preview"
             | "--spelling-review"
+            | "--clipboard-images"
+            | "--snippet-menu"
             | "--updated",
         ) => true,
         _ => false,

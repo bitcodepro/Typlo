@@ -159,7 +159,7 @@ impl<T: Clone + Eq> Session<T> {
         Ok(true)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn insert_snippet(
         &mut self,
         editor: &mut impl Editor<Target = T>,

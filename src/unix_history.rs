@@ -309,6 +309,19 @@ impl History {
             .collect())
     }
 
+    #[cfg(all(target_os = "macos", feature = "gui"))]
+    pub(crate) fn image_ids(&self) -> io::Result<Vec<i64>> {
+        let mut query = self
+            .db
+            .prepare("SELECT id FROM clips WHERE kind=2 ORDER BY last_used DESC,id DESC")
+            .map_err(io::Error::other)?;
+        query
+            .query_map([], |row| row.get(0))
+            .map_err(io::Error::other)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(io::Error::other)
+    }
+
     pub fn load(&self, id: i64) -> io::Result<Option<Clip>> {
         let row: Option<(u8, Vec<u8>)> = self
             .db

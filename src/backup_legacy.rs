@@ -97,6 +97,7 @@ const SETTINGS_FIELDS: &[(&str, &str)] = &[
         "macScreenshotShortcutMigrated",
         "mac_screenshot_shortcut_migrated",
     ),
+    ("macPopupShortcutsMigrated", "mac_popup_shortcuts_migrated"),
     ("excludedApps", "history_excluded_apps"),
     ("historyEnabled", "history_enabled"),
     ("historyMoveUsedToTop", "history_move_to_top"),

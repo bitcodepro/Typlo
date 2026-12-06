@@ -1,8 +1,9 @@
+use super::drawing::{self, Drawing};
 use super::{AxEditor, Cf, Keyboard, NULL, Raw, unsupported};
 use crate::{
     config,
     edit::{Editor, Session, Snapshot},
-    hotkeys::{Action, Chord},
+    hotkeys::{Action, Chord, DrawingButton, DrawingShortcut},
     layout::{self, Language},
     lexicon::Decision,
     snippets::Snippets,
@@ -29,6 +30,7 @@ const MODIFIER_FLAGS: u64 = 0x001e_0000 | FUNCTION_FLAG;
 const PAIR: u64 = 0x0006_0000;
 const EVENT_TAG: u32 = 42;
 const RELEASE_TAG: i64 = 0x5459_504c_4f45_4449;
+const REPLACEMENT_TAG: i64 = 0x5459_504c_5445_5854;
 const QUIT_TAG: i64 = 0x5459_504c_5155_4954;
 const ESCAPE_KEY: u16 = 53;
 const MAX_BUFFERED_EVENTS: usize = 32;
@@ -100,6 +102,7 @@ unsafe extern "C" {
     fn CGEventTapEnable(tap: Raw, enable: bool);
     fn CGEventTapIsEnabled(tap: Raw) -> bool;
     fn CGEventGetFlags(event: Raw) -> u64;
+    fn CGEventGetLocation(event: Raw) -> objc2_foundation::NSPoint;
     fn CGEventGetIntegerValueField(event: Raw, field: u32) -> i64;
     fn CGEventSourceFlagsState(state: i32) -> u64;
     fn CGEventCreateCopy(event: Raw) -> Raw;
@@ -110,12 +113,51 @@ unsafe extern "C" {
     fn CGEventPostToPid(pid: i32, event: Raw);
     fn CGPreflightPostEventAccess() -> bool;
     fn CGEventTapPostEvent(proxy: Raw, event: Raw);
+    fn CGEventKeyboardSetUnicodeString(event: Raw, length: usize, data: *const u16);
     fn CGEventKeyboardGetUnicodeString(
         event: Raw,
         capacity: usize,
         length: *mut usize,
         output: *mut u16,
     );
+}
+
+// Use a single short Unicode key event so an editor observes one text insertion.
+pub(super) fn replacement_events(text: &[u16]) -> io::Result<[Cf; 2]> {
+    const SPACE: u16 = 49;
+    const BACKSPACE: u16 = 51;
+    let replacement = String::from_utf16(text).map_err(io::Error::other)?;
+    if text.len() > 20 || replacement.chars().any(char::is_control) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This field supports only short keyboard replacements",
+        ));
+    }
+    if !unsafe { CGPreflightPostEventAccess() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Allow Typlo to send keystrokes in macOS Accessibility settings",
+        ));
+    }
+    let key = if text.is_empty() { BACKSPACE } else { SPACE };
+    let down = Cf::take(unsafe { CGEventCreateKeyboardEvent(NULL, key, true) })?;
+    let up = Cf::take(unsafe { CGEventCreateKeyboardEvent(NULL, key, false) })?;
+    for event in [&down, &up] {
+        unsafe {
+            CGEventSetFlags(event.get(), 0);
+            CGEventSetIntegerValueField(event.get(), EVENT_TAG, REPLACEMENT_TAG);
+            if !text.is_empty() {
+                CGEventKeyboardSetUnicodeString(event.get(), text.len(), text.as_ptr());
+            }
+        }
+    }
+    Ok([down, up])
+}
+
+pub(super) fn post_replacement(pid: i32, events: &[Cf; 2]) {
+    for event in events {
+        unsafe { CGEventPostToPid(pid, event.get()) };
+    }
 }
 
 #[cfg(feature = "gui")]
@@ -163,13 +205,17 @@ enum Operation {
 struct Bindings {
     keys: HashMap<(u16, u64), Operation>,
     modifier_cycle: bool,
+    drawing: DrawingShortcut,
 }
 
 impl Bindings {
     fn new(settings: &config::Config) -> io::Result<Self> {
         let commands = settings.hotkeys.bindings()?;
         let direct = settings.direct_bindings(&commands)?;
-        let mut output = Self::default();
+        let mut output = Self {
+            drawing: settings.drawing_shortcut,
+            ..Self::default()
+        };
         for (action, chord) in commands {
             if action == Action::Switch && chord.key == 0 {
                 output.modifier_cycle = true;
@@ -247,6 +293,7 @@ struct Tap {
     other_key: bool,
     port: Raw,
     mouse_port: Raw,
+    drawing: Drawing,
     buffered: Vec<Cf>,
 }
 
@@ -289,11 +336,42 @@ fn replay(state: &mut Tap, proxy: Raw) {
 }
 
 unsafe extern "C" fn observe_mouse(_: Raw, kind: u32, event: Raw, context: *mut c_void) -> Raw {
-    // Listening without intercepting keeps clicks independent of Typlo's responsiveness.
+    // Only the drawing gesture intercepts mouse events. Rendering runs on the AppKit timer.
     let state = unsafe { &mut *context.cast::<Tap>() };
     if kind >= u32::MAX - 1 {
+        state.drawing.released();
         unsafe { CGEventTapEnable(state.mouse_port, true) };
         return event;
+    }
+    let shortcut = state.bindings.try_read().map_or(
+        DrawingShortcut {
+            button: DrawingButton::Off,
+            ..DrawingShortcut::default()
+        },
+        |bindings| bindings.drawing,
+    );
+    let flags = unsafe { CGEventGetFlags(event) };
+    let modifiers = [
+        (0x80000, 1),
+        (0x40000, 2),
+        (0x20000, 4),
+        (FUNCTION_FLAG, 8),
+        (0x100000, 16),
+    ]
+    .into_iter()
+    .fold(0, |modifiers, (flag, bit)| {
+        modifiers | if flags & flag != 0 { bit } else { 0 }
+    });
+    let drawing = state.drawing.pointer(
+        kind,
+        unsafe { CGEventGetIntegerValueField(event, 3) },
+        modifiers,
+        unsafe { CGEventGetLocation(event) },
+        unsafe { CGEventGetIntegerValueField(event, 11) },
+        shortcut,
+    );
+    if !matches!(kind, 1 | 3 | 25) {
+        return if drawing { NULL } else { event };
     }
     state.other_key |= unsafe { CGEventGetFlags(event) } & MODIFIER_FLAGS != 0;
     let revision = state
@@ -303,7 +381,7 @@ unsafe extern "C" fn observe_mouse(_: Raw, kind: u32, event: Raw, context: *mut 
     let _ = state
         .sender
         .try_send(Message::Key(Input::Reset, 0, revision));
-    event
+    if drawing { NULL } else { event }
 }
 
 unsafe extern "C" fn callback(proxy: Raw, kind: u32, event: Raw, context: *mut c_void) -> Raw {
@@ -320,6 +398,9 @@ unsafe extern "C" fn callback(proxy: Raw, kind: u32, event: Raw, context: *mut c
         return event;
     }
     let keyboard = matches!(kind, KEY_DOWN | KEY_UP | FLAGS);
+    if keyboard && unsafe { CGEventGetIntegerValueField(event, EVENT_TAG) } == REPLACEMENT_TAG {
+        return event;
+    }
     if keyboard && unsafe { CGEventGetIntegerValueField(event, EVENT_TAG) } == QUIT_TAG {
         super::tray::request_stop();
         return NULL;
@@ -418,6 +499,11 @@ unsafe extern "C" fn callback(proxy: Raw, kind: u32, event: Raw, context: *mut c
             })
             .copied()
     });
+    if matches!(command, Some(Operation::Command(Action::ClearDrawing))) {
+        state.drawing.clear();
+        *swallowed = true;
+        return NULL;
+    }
     if let Some(command) = command
         && state
             .sender
@@ -446,6 +532,8 @@ pub(super) fn run(
     let (sender, receiver) = mpsc::sync_channel(64);
     let history = Arc::new(Mutex::new(super::tray::History::default()));
     let tray = super::tray::Tray::new(profile, Arc::clone(&history))?;
+    let main = objc2::MainThreadMarker::new()
+        .ok_or_else(|| io::Error::other("Typlo requires the macOS main thread"))?;
     let mut context = Tap {
         bindings: Arc::clone(&bindings),
         revision: Arc::clone(&revision),
@@ -455,6 +543,7 @@ pub(super) fn run(
         other_key: false,
         port: NULL,
         mouse_port: NULL,
+        drawing: Drawing::new(main),
         buffered: Vec::new(),
     };
     let events = [KEY_DOWN, KEY_UP, FLAGS]
@@ -471,13 +560,12 @@ pub(super) fn run(
     })?;
     context.port = port.get();
     let source = Cf::take(unsafe { CFMachPortCreateRunLoopSource(NULL, port.get(), 0) })?;
-    let mouse_events = (1u64 << 1) | (1u64 << 3) | (1u64 << 25);
     let mouse = Cf::take(unsafe {
         CGEventTapCreate(
             1,
             0,
-            1,
-            mouse_events,
+            0,
+            drawing::EVENT_MASK,
             observe_mouse,
             (&mut context as *mut Tap).cast(),
         )
@@ -639,6 +727,13 @@ fn process(
     let mut session = Session::default();
     let mut spelling: Option<SpellingJob> = None;
     let mut tools: Option<ToolJob> = None;
+    #[cfg(feature = "gui")]
+    let mut images: Option<std::process::Child> = None;
+    #[cfg(feature = "gui")]
+    let mut snippet_picker: Option<(
+        Snapshot<Cf>,
+        crate::jobs::Task<Option<crate::snippets::Template>>,
+    )> = None;
     let mut capture: Option<std::process::Child> = None;
     let mut last_automatic = None;
     let mut foreground = String::new();
@@ -672,10 +767,41 @@ fn process(
                 }
             }
         }
+        #[cfg(feature = "gui")]
+        if images
+            .as_mut()
+            .is_some_and(|child| !matches!(child.try_wait(), Ok(None)))
+        {
+            images = None;
+        }
+        #[cfg(feature = "gui")]
+        if let Some(result) = snippet_picker.as_ref().and_then(|(_, task)| task.poll()) {
+            let (snapshot, _) = snippet_picker.take().expect("snippet menu has an origin");
+            editor.guard = Some((Arc::clone(&revision), revision.load(Ordering::Acquire)));
+            if let Err(error) = result.and_then(|template| {
+                if let Some(template) = template {
+                    session.insert_snippet(&mut editor, snapshot, &template.with_lf())?;
+                }
+                Ok(())
+            }) && error.kind() != io::ErrorKind::Interrupted
+            {
+                crate::runtime_error!("Typlo snippet menu: {error}");
+            }
+            editor.lease = None;
+            editor.guard = None;
+        }
         if shutdown.requested() {
             return post_control(QUIT_TAG);
         }
-        let wait = if spelling.is_some() || automatic.is_some() || tools.is_some() {
+        #[cfg(feature = "gui")]
+        let snippet_picker_open = snippet_picker.is_some();
+        #[cfg(not(feature = "gui"))]
+        let snippet_picker_open = false;
+        let wait = if spelling.is_some()
+            || automatic.is_some()
+            || tools.is_some()
+            || snippet_picker_open
+        {
             20
         } else {
             200
@@ -758,6 +884,47 @@ fn process(
                         && let Err(error) = history.show(&profile, origin)
                     {
                         crate::runtime_error!("Typlo clipboard: {error}");
+                    }
+                    continue;
+                }
+                #[cfg(feature = "gui")]
+                if matches!(command, Operation::Command(Action::ClipboardImages)) {
+                    if images.is_none() {
+                        match crate::jobs::gui().and_then(|path| {
+                            std::process::Command::new(path)
+                                .arg("--clipboard-images")
+                                .arg(&profile)
+                                .spawn()
+                        }) {
+                            Ok(child) => images = Some(child),
+                            Err(error) => crate::runtime_error!("Typlo clipboard images: {error}"),
+                        }
+                    }
+                    continue;
+                }
+                #[cfg(feature = "gui")]
+                if matches!(command, Operation::Command(Action::SnippetMenu)) {
+                    if snippet_picker.is_none() {
+                        editor.guard = Some((Arc::clone(&revision), expected));
+                        match editor.snapshot().and_then(|snapshot| {
+                            let pid = editor.pid()? as usize;
+                            let profile = profile.clone();
+                            let task = crate::jobs::Task::start(move |canceled| {
+                                crate::jobs::exchange(
+                                    &crate::jobs::gui()?,
+                                    "--snippet-menu",
+                                    &profile,
+                                    &pid,
+                                    None,
+                                    canceled,
+                                )
+                            })?;
+                            Ok((snapshot, task))
+                        }) {
+                            Ok(picker) => snippet_picker = Some(picker),
+                            Err(error) => crate::runtime_error!("Typlo snippet menu: {error}"),
+                        }
+                        editor.guard = None;
                     }
                     continue;
                 }

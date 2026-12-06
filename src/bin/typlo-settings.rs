@@ -110,6 +110,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let origin = (origin[0] != 0 && origin[1] != 0).then_some(origin);
         return typlo_rust::unix_history_view::run(profile, origin);
     }
+    #[cfg(target_os = "macos")]
+    if let Some(mode @ ("--clipboard-images" | "--snippet-menu")) =
+        mode.as_deref().and_then(std::ffi::OsStr::to_str)
+    {
+        let profile = ui_profile(args.next())?;
+        return typlo_rust::mac_popups::run(profile, mode);
+    }
     #[cfg(windows)]
     if let Some(mode) = mode.as_deref() {
         if mode == "--ocr-smoke" {
@@ -1362,7 +1369,7 @@ impl Workspace {
                 self.settings.mac_screenshot_shortcut_migrated = true;
             }
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         edit_drawing_shortcut(ui, &mut self.settings.drawing_shortcut);
         for layout in available_choices() {
             let current = self
@@ -1407,7 +1414,7 @@ impl Workspace {
             };
             shortcut_row(ui, &label, action.label());
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             use typlo_rust::hotkeys::{DrawingButton, DrawingShortcut};
             let shortcut = self.settings.drawing_shortcut;
@@ -2489,7 +2496,7 @@ fn shortcut_row(ui: &mut Ui, shortcut: &str, action: &str) {
     setting_row(ui, shortcut, |ui| ui.label(action));
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn edit_drawing_shortcut(ui: &mut Ui, shortcut: &mut typlo_rust::hotkeys::DrawingShortcut) {
     use typlo_rust::hotkeys::{DrawingButton, DrawingShortcut};
     setting_row(ui, DrawingShortcut::label(), |ui| {

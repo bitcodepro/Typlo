@@ -16,6 +16,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "mac_drawing.rs"]
+mod drawing;
 #[path = "mac_input.rs"]
 mod input;
 #[path = "mac_tray.rs"]
@@ -432,6 +434,30 @@ impl AxEditor {
             .is_none_or(|(current, expected)| current.load(Ordering::Acquire) == *expected)
     }
 
+    fn can_set(&self, target: &Cf, attribute: &Cf) -> bool {
+        let mut writable = 0;
+        (unsafe { AXUIElementIsAttributeSettable(target.get(), attribute.get(), &mut writable) })
+            == 0
+            && writable != 0
+    }
+
+    fn wait_for_edit(&mut self, expected: &Snapshot<Cf>, before: &Snapshot<Cf>) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_millis(75);
+        loop {
+            if !self.lease.as_ref().is_none_or(input::EditLease::quiet) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let current = self.snapshot()?;
+            if current == *expected {
+                return Ok(());
+            }
+            if current != *before || Instant::now() >= deadline {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn set_range(&self, target: &Cf, range: Range<usize>) -> io::Result<()> {
         let location = isize::try_from(range.start).map_err(io::Error::other)?;
         let length = isize::try_from(range.len()).map_err(io::Error::other)?;
@@ -489,11 +515,7 @@ impl Editor for AxEditor {
         {
             return Err(unsupported());
         }
-        let mut writable = 0;
-        status(unsafe {
-            AXUIElementIsAttributeSettable(target.get(), self.selection.get(), &mut writable)
-        })?;
-        if writable == 0 {
+        if !self.can_set(&target, &self.selection) && !self.can_set(&target, &self.range) {
             return Err(unsupported());
         }
         let document = units(self.read(&target, &self.value)?.get())?;
@@ -531,9 +553,12 @@ impl Editor for AxEditor {
         if self.snapshot()? != *expected {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let value = Cf::take(unsafe {
-            CFStringCreateWithCharacters(NULL, replacement.as_ptr(), replacement.len() as isize)
-        })?;
+        let writes_selection = self.can_set(&expected.target, &self.selection);
+        let events = if writes_selection {
+            None
+        } else {
+            Some(input::replacement_events(replacement)?)
+        };
         let moved = range != expected.selection;
         if self.guard.is_some() {
             self.lease = Some(input::EditLease::acquire()?);
@@ -546,24 +571,53 @@ impl Editor for AxEditor {
             {
                 return Err(io::ErrorKind::Interrupted.into());
             }
+            let mut selected = expected.clone();
+            selected.selection = range.clone();
             if moved {
                 self.set_range(&expected.target, range.clone())?;
             }
-            let snapshot = self.snapshot()?;
-            if snapshot.target != expected.target
-                || snapshot.document != expected.document
-                || snapshot.selection != range
-                || !self.lease.as_ref().is_none_or(input::EditLease::quiet)
-            {
-                return Err(io::ErrorKind::Interrupted.into());
+            if let Some(events) = events.as_ref() {
+                // Chromium reports selection changes asynchronously. Wait for that
+                // exact range and confirm the insertion before replaying input.
+                self.wait_for_edit(&selected, expected)?;
+                let pid = self.pid()?;
+                let mut target_pid = 0;
+                status(unsafe { AXUIElementGetPid(expected.target.get(), &mut target_pid) })?;
+                if target_pid != pid
+                    || self.snapshot()? != selected
+                    || !self.lease.as_ref().is_none_or(input::EditLease::quiet)
+                {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                input::post_replacement(pid, events);
+                let mut after = selected.clone();
+                after
+                    .document
+                    .splice(range.clone(), replacement.iter().copied());
+                let caret = range.start + replacement.len();
+                after.selection = caret..caret;
+                self.wait_for_edit(&after, &selected)
+            } else {
+                if self.snapshot()? != selected
+                    || !self.lease.as_ref().is_none_or(input::EditLease::quiet)
+                {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let value = Cf::take(unsafe {
+                    CFStringCreateWithCharacters(
+                        NULL,
+                        replacement.as_ptr(),
+                        replacement.len() as isize,
+                    )
+                })?;
+                status(unsafe {
+                    AXUIElementSetAttributeValue(
+                        expected.target.get(),
+                        self.selection.get(),
+                        value.get(),
+                    )
+                })
             }
-            status(unsafe {
-                AXUIElementSetAttributeValue(
-                    expected.target.get(),
-                    self.selection.get(),
-                    value.get(),
-                )
-            })
         })();
         if result.is_err()
             && moved
