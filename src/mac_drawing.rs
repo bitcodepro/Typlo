@@ -3,13 +3,19 @@ use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
 };
 use objc2_app_kit::{
-    NSBackingStoreType, NSBezierPath, NSColor, NSLineCapStyle, NSLineJoinStyle, NSScreen,
-    NSStatusWindowLevel, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSApplicationDidChangeScreenParametersNotification, NSBackingStoreType, NSBezierPath, NSColor,
+    NSLineCapStyle, NSLineJoinStyle, NSScreen, NSStatusWindowLevel, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSObject, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSTimer,
+    NSNotification, NSNotificationCenter, NSObject, NSPoint, NSRect, NSRunLoop,
+    NSRunLoopCommonModes, NSSize, NSTimer,
 };
-use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    rc::Rc,
+};
 
 const DOWN: [u32; 3] = [1, 3, 25];
 const UP: [u32; 3] = [2, 4, 26];
@@ -139,9 +145,35 @@ struct Layer {
     view: Retained<InkView>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum LayerRefresh {
+    Idle,
+    Remove,
+    Rebuild,
+    Redraw,
+}
+
+fn layer_refresh(
+    ink_changed: bool,
+    screens_changed: bool,
+    has_ink: bool,
+    has_layers: bool,
+) -> LayerRefresh {
+    if !ink_changed && !screens_changed {
+        LayerRefresh::Idle
+    } else if !has_ink {
+        LayerRefresh::Remove
+    } else if screens_changed || !has_layers {
+        LayerRefresh::Rebuild
+    } else {
+        LayerRefresh::Redraw
+    }
+}
+
 struct DisplayState {
     canvas: Rc<RefCell<Canvas>>,
     layers: RefCell<Vec<Layer>>,
+    screens_changed: Cell<bool>,
 }
 
 define_class!(
@@ -152,23 +184,30 @@ define_class!(
     struct Display;
 
     impl Display {
+        #[unsafe(method(screenParametersChanged:))]
+        fn change_screens(&self, _: &NSNotification) {
+            self.ivars().screens_changed.set(true);
+        }
+
         #[unsafe(method(refreshInk:))]
         fn refresh(&self, _: &NSTimer) {
             let mut layers = self.ivars().layers.borrow_mut();
-            let (changed, empty) = {
+            let (ink_changed, has_ink) = {
                 let mut canvas = self.ivars().canvas.borrow_mut();
-                (std::mem::take(&mut canvas.changed), canvas.strokes.is_empty())
+                (std::mem::take(&mut canvas.changed), !canvas.strokes.is_empty())
             };
-            if !changed {
-                return;
-            }
-            if empty {
+            let refresh = layer_refresh(
+                ink_changed, self.ivars().screens_changed.replace(false), has_ink, !layers.is_empty(),
+            );
+            if matches!(refresh, LayerRefresh::Remove | LayerRefresh::Rebuild) {
                 for layer in layers.drain(..) {
-                    layer.window.orderOut(None);
+                    layer.window.close();
                 }
+            }
+            if matches!(refresh, LayerRefresh::Idle | LayerRefresh::Remove) {
                 return;
             }
-            if layers.is_empty() {
+            if refresh == LayerRefresh::Rebuild {
                 let main = self.mtm();
                 let screens = NSScreen::screens(main);
                 let Some(primary) = screens.firstObject() else { return; };
@@ -258,6 +297,7 @@ fn drag_threshold(origin: NSPoint, point: NSPoint) -> bool {
 
 pub(super) struct Drawing {
     canvas: Rc<RefCell<Canvas>>,
+    display: Retained<Display>,
     timer: Retained<NSTimer>,
 }
 
@@ -269,6 +309,7 @@ impl Drawing {
                 super(Display::alloc(main).set_ivars(DisplayState {
                     canvas: Rc::clone(&canvas),
                     layers: RefCell::new(Vec::new()),
+                    screens_changed: Cell::new(false),
                 })),
                 init
             ]
@@ -282,8 +323,20 @@ impl Drawing {
                 true,
             )
         };
-        unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
-        Self { canvas, timer }
+        unsafe {
+            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                &display,
+                sel!(screenParametersChanged:),
+                Some(NSApplicationDidChangeScreenParametersNotification),
+                None,
+            );
+        }
+        Self {
+            canvas,
+            display,
+            timer,
+        }
     }
 
     pub(super) fn start(&self, pending: PendingClick) {
@@ -309,6 +362,7 @@ impl Drawing {
 
 impl Drop for Drawing {
     fn drop(&mut self) {
+        unsafe { NSNotificationCenter::defaultCenter().removeObserver(&self.display) };
         self.timer.invalidate();
     }
 }
@@ -343,4 +397,31 @@ fn draws_only_with_the_configured_gesture_and_wheel_applies_to_future_strokes() 
     canvas.start(0, point);
     assert_eq!(canvas.strokes[0].width, 6.);
     assert_eq!(canvas.strokes[1].width, 7.);
+}
+
+#[cfg(test)]
+#[test]
+fn changing_screens_rebuilds_layers_even_when_no_new_ink_was_drawn() {
+    assert_eq!(
+        layer_refresh(false, true, true, true),
+        LayerRefresh::Rebuild
+    );
+    assert_eq!(
+        layer_refresh(false, true, true, false),
+        LayerRefresh::Rebuild
+    );
+    assert_eq!(
+        layer_refresh(false, true, false, false),
+        LayerRefresh::Remove
+    );
+    assert_eq!(layer_refresh(false, false, true, true), LayerRefresh::Idle);
+    assert_eq!(layer_refresh(true, false, true, true), LayerRefresh::Redraw);
+    assert_eq!(
+        layer_refresh(true, false, true, false),
+        LayerRefresh::Rebuild
+    );
+    assert_eq!(
+        layer_refresh(true, false, false, true),
+        LayerRefresh::Remove
+    );
 }
