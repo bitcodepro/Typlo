@@ -32,6 +32,8 @@ pub struct Config {
     pub protect_technical: bool,
     pub capture_shape: CaptureShape,
     pub capture_editor_after_copy: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mac_screenshot_shortcut_migrated: bool,
     pub history_enabled: bool,
     pub history_move_to_top: bool,
     pub history_items: u32,
@@ -93,9 +95,14 @@ impl Default for ApplicationRule {
 }
 
 impl Config {
-    fn migrate_mac_screenshot_shortcut(&mut self) {
+    #[cfg(target_os = "macos")]
+    fn migrate_mac_screenshot_shortcut(&mut self) -> bool {
+        if self.mac_screenshot_shortcut_migrated {
+            return false;
+        }
+        self.mac_screenshot_shortcut_migrated = true;
         if !Chord::parse(&self.hotkeys.capture_copy).is_some_and(Chord::screen_capture) {
-            return;
+            return true;
         }
         let previous = std::mem::replace(&mut self.hotkeys.capture_copy, "Fn+Shift+S".into());
         if self
@@ -106,6 +113,7 @@ impl Config {
         {
             self.hotkeys.capture_copy = previous;
         }
+        true
     }
 
     pub(crate) fn direct_bindings(
@@ -240,6 +248,7 @@ impl Default for Config {
             protect_technical: true,
             capture_shape: CaptureShape::Rectangle,
             capture_editor_after_copy: false,
+            mac_screenshot_shortcut_migrated: cfg!(target_os = "macos"),
             history_enabled: true,
             history_move_to_top: true,
             history_items: 500,
@@ -339,20 +348,45 @@ pub fn load_repaired(directory: &Path) -> io::Result<(Config, Vec<Repaired>)> {
 }
 
 fn read_saved(directory: &Path) -> io::Result<Option<(Config, Vec<u8>)>> {
-    let stored = crate::dictionary::Dictionary::new(directory).read_settings()?;
-    match stored
-        .map(Ok)
-        .unwrap_or_else(|| fs::read(directory.join("settings.json")))
-    {
-        Ok(data) => {
-            let mut settings: Config = serde_json::from_slice(&data).map_err(io::Error::other)?;
-            if cfg!(target_os = "macos") {
-                settings.migrate_mac_screenshot_shortcut();
+    let dictionary = crate::dictionary::Dictionary::new(directory);
+    loop {
+        let stored = dictionary.read_settings()?;
+        let data = match stored.as_ref() {
+            Some(data) => std::borrow::Cow::Borrowed(data.as_slice()),
+            None => match fs::read(directory.join("settings.json")) {
+                Ok(data) => std::borrow::Cow::Owned(data),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            },
+        };
+        let settings: Config = serde_json::from_slice(&data).map_err(io::Error::other)?;
+        #[cfg(target_os = "macos")]
+        let mut settings = settings;
+        #[cfg(target_os = "macos")]
+        if settings.migrate_mac_screenshot_shortcut() {
+            // Preserve unrelated settings, including keys this version does not understand.
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&data).map_err(io::Error::other)?;
+            let document = document.as_object_mut().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "Expected a settings object")
+            })?;
+            document.insert("mac_screenshot_shortcut_migrated".into(), true.into());
+            if let Some(hotkeys) = document
+                .get_mut("hotkeys")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                hotkeys.insert(
+                    "capture_copy".into(),
+                    settings.hotkeys.capture_copy.clone().into(),
+                );
             }
-            Ok(Some((settings, data)))
+            let migrated = serde_json::to_vec(&document).map_err(io::Error::other)?;
+            if !dictionary.write_migrated_settings(stored.as_deref(), &migrated)? {
+                continue;
+            }
+            return Ok(Some((settings, migrated)));
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+        return Ok(Some((settings, data.into_owned())));
     }
 }
 
@@ -649,19 +683,68 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn migrates_only_the_old_mac_screenshot_default_when_fn_is_available() {
-        let mut settings = Config::default();
-        settings.hotkeys.capture_copy = "Shift+Win+S".into();
-        settings.migrate_mac_screenshot_shortcut();
+    fn migrates_the_legacy_screenshot_binding_and_keeps_a_new_command_binding() {
+        let profile = tempfile::tempdir().unwrap();
+        let dictionary = crate::dictionary::Dictionary::new(profile.path());
+        fs::write(
+            profile.path().join("settings.json"),
+            br#"{"hotkeys":{"capture_copy":"Shift+Win+S"},"unrelated_setting":42}"#,
+        )
+        .unwrap();
+
+        let mut settings = load(profile.path()).unwrap();
         assert_eq!(settings.hotkeys.capture_copy, "Fn+Shift+S");
-        settings.hotkeys.capture_copy = "Win+Shift+A".into();
-        settings.migrate_mac_screenshot_shortcut();
-        assert_eq!(settings.hotkeys.capture_copy, "Win+Shift+A");
-        settings.hotkeys.capture_copy = "Win+Shift+S".into();
-        settings.hotkeys.history = "Fn+Shift+S".into();
-        settings.migrate_mac_screenshot_shortcut();
+        let stored = dictionary.read_settings().unwrap().unwrap();
+        let stored: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+        assert_eq!(stored["mac_screenshot_shortcut_migrated"], true);
+        assert_eq!(stored["unrelated_setting"], 42);
+        assert_eq!(stored["hotkeys"]["capture_copy"], "Fn+Shift+S");
+
+        // The shortcut recorder represents Command using the same Win token as legacy profiles.
+        settings.hotkeys.capture_copy = "Shift+Win+S".into();
+        save(profile.path(), &settings).unwrap();
+        assert!(!dictionary.write_migrated_settings(None, b"stale").unwrap());
+        assert!(
+            !dictionary
+                .write_migrated_settings(Some(b"stale"), b"stale")
+                .unwrap()
+        );
+        let restarted = load(profile.path()).unwrap();
+        assert_eq!(restarted.hotkeys.capture_copy, "Shift+Win+S");
+        assert_eq!(
+            load_repaired(profile.path())
+                .unwrap()
+                .0
+                .hotkeys
+                .capture_copy,
+            "Shift+Win+S"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn conflicting_and_custom_shortcuts_are_preserved_on_mac_migration() {
+        let profile = tempfile::tempdir().unwrap();
+        let dictionary = crate::dictionary::Dictionary::new(profile.path());
+        dictionary
+            .write_settings(br#"{"hotkeys":{"capture_copy":"Win+Shift+S","history":"Fn+Shift+S"}}"#)
+            .unwrap();
+        let mut settings = load(profile.path()).unwrap();
         assert_eq!(settings.hotkeys.capture_copy, "Win+Shift+S");
-        assert!(settings.hotkeys.bindings().is_ok());
+        settings.hotkeys.history = "Ctrl+Shift+V".into();
+        save(profile.path(), &settings).unwrap();
+        assert_eq!(
+            load(profile.path()).unwrap().hotkeys.capture_copy,
+            "Win+Shift+S"
+        );
+
+        for shortcut in ["Win+Shift+A", ""] {
+            let document = serde_json::json!({"hotkeys":{"capture_copy": shortcut}});
+            dictionary
+                .write_settings(&serde_json::to_vec(&document).unwrap())
+                .unwrap();
+            assert_eq!(load(profile.path()).unwrap().hotkeys.capture_copy, shortcut);
+        }
     }
 
     #[cfg(windows)]
