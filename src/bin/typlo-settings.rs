@@ -1352,9 +1352,15 @@ impl Workspace {
             {
                 continue;
             }
-            setting_row(ui, action.label(), |ui| {
+            let changed = setting_row(ui, action.label(), |ui| {
                 edit_hotkey(ui, action as i32, shortcut)
             });
+            if cfg!(target_os = "macos")
+                && changed
+                && action == typlo_rust::hotkeys::Action::CaptureCopy
+            {
+                self.settings.mac_screenshot_shortcut_migrated = true;
+            }
         }
         #[cfg(windows)]
         edit_drawing_shortcut(ui, &mut self.settings.drawing_shortcut);

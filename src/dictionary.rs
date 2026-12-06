@@ -495,6 +495,19 @@ fn replace_corrections(db: &Connection, corrections: &[(String, String)]) -> rus
     Ok(())
 }
 
+pub(crate) fn is_busy(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rusqlite::Error>())
+        .and_then(rusqlite::Error::sqlite_error_code)
+        .is_some_and(|code| {
+            matches!(
+                code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+        })
+}
+
 fn update_settings(db: &Connection, data: &[u8]) -> rusqlite::Result<()> {
     db.execute(
         "INSERT INTO rust_settings VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET data=excluded.data",

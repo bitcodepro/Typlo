@@ -61,26 +61,13 @@ pub(crate) fn move_payload_last(db: &mut Connection) -> io::Result<()> {
     let result = match rebuild(db) {
         // Another process is rebuilding or writing. The old layout still works,
         // only slower, so the rebuild is retried on the next open.
-        Err(error) if is_busy(&error) => Ok(()),
+        Err(error) if crate::dictionary::is_busy(&error) => Ok(()),
         result => result,
     };
     let restored = db
         .pragma_update(None, "foreign_keys", foreign_keys)
         .map_err(io::Error::other);
     result.and(restored)
-}
-
-fn is_busy(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<rusqlite::Error>())
-        .and_then(rusqlite::Error::sqlite_error_code)
-        .is_some_and(|code| {
-            matches!(
-                code,
-                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-            )
-        })
 }
 
 fn rebuild(db: &mut Connection) -> io::Result<()> {
