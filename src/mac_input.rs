@@ -1,4 +1,4 @@
-use super::drawing::{self, Drawing, PendingClick, PendingGesture};
+use super::drawing::{self, CanceledClicks, Drawing, PendingClick, PendingGesture};
 use super::{AxEditor, Cf, Keyboard, NULL, Raw, unsupported};
 use crate::{
     config,
@@ -104,8 +104,6 @@ unsafe extern "C" {
     fn CGEventTapIsEnabled(tap: Raw) -> bool;
     fn CGEventGetFlags(event: Raw) -> u64;
     fn CGEventGetLocation(event: Raw) -> objc2_foundation::NSPoint;
-    fn CGEventSetLocation(event: Raw, location: objc2_foundation::NSPoint);
-    fn CGEventCreate(source: Raw) -> Raw;
     fn CGEventGetIntegerValueField(event: Raw, field: u32) -> i64;
     fn CGEventSourceFlagsState(state: i32) -> u64;
     fn CGEventCreateCopy(event: Raw) -> Raw;
@@ -419,6 +417,7 @@ struct Tap {
     mouse_port: Raw,
     drawing: Drawing,
     pending_mouse: Option<PendingClick>,
+    canceled_mouse: CanceledClicks,
     buffered: Vec<Cf>,
 }
 
@@ -463,20 +462,21 @@ fn replay(state: &mut Tap, proxy: Raw) {
 unsafe extern "C" fn observe_mouse(proxy: Raw, kind: u32, event: Raw, context: *mut c_void) -> Raw {
     // Leave ordinary clicks intact unless the drawing button is dragged. Rendering runs on the AppKit timer.
     let state = unsafe { &mut *context.cast::<Tap>() };
+    let screen_revision = state.drawing.screen_revision();
+    state
+        .canceled_mouse
+        .discard_stale(&mut state.pending_mouse, screen_revision);
     if kind >= u32::MAX - 1 {
         state.drawing.released();
         unsafe { CGEventTapEnable(state.mouse_port, true) };
         if let Some(pending) = state.pending_mouse.take() {
-            if !pending.has_stale_origin(state.drawing.screen_revision()) {
-                unsafe { CGEventTapPostEvent(proxy, pending.event.get()) };
-            } else if let Ok(pointer) = Cf::take(unsafe { CGEventCreate(NULL) }) {
-                unsafe {
-                    CGEventSetLocation(pending.event.get(), CGEventGetLocation(pointer.get()));
-                    CGEventTapPostEvent(proxy, pending.event.get());
-                }
-            }
+            unsafe { CGEventTapPostEvent(proxy, pending.event.get()) };
         }
         return event;
+    }
+    let button = unsafe { CGEventGetIntegerValueField(event, 3) };
+    if state.canceled_mouse.discard_event(kind, button) {
+        return NULL;
     }
     let shortcut = state.bindings.try_read().map_or(
         DrawingShortcut {
@@ -499,21 +499,15 @@ unsafe extern "C" fn observe_mouse(proxy: Raw, kind: u32, event: Raw, context: *
     });
     let point = unsafe { CGEventGetLocation(event) };
     let button_down = matches!(kind, 1 | 3 | 25);
-    let screen_revision = state.drawing.screen_revision();
     if let Some(pending) = &state.pending_mouse {
-        match pending.on_event(kind, point, screen_revision) {
+        match pending.on_event(kind, point) {
             PendingGesture::Draw => state
                 .drawing
                 .start(state.pending_mouse.take().expect("pending drawing click")),
             PendingGesture::AwaitDrag => return NULL,
-            PendingGesture::Replay { rebase } => {
+            PendingGesture::Replay => {
                 let pending = state.pending_mouse.take().expect("pending drawing click");
-                unsafe {
-                    if rebase {
-                        CGEventSetLocation(pending.event.get(), point);
-                    }
-                    CGEventTapPostEvent(proxy, pending.event.get());
-                }
+                unsafe { CGEventTapPostEvent(proxy, pending.event.get()) };
             }
             PendingGesture::Ignore => {}
         }
@@ -526,7 +520,7 @@ unsafe extern "C" fn observe_mouse(proxy: Raw, kind: u32, event: Raw, context: *
     }
     state.pending_mouse = PendingClick::start(
         kind,
-        unsafe { CGEventGetIntegerValueField(event, 3) },
+        button,
         modifiers,
         point,
         screen_revision,
@@ -714,6 +708,7 @@ pub(super) fn run(
         mouse_port: NULL,
         drawing: Drawing::new(main),
         pending_mouse: None,
+        canceled_mouse: CanceledClicks::default(),
         buffered: Vec::new(),
     };
     let events = [KEY_DOWN, KEY_UP, FLAGS]
