@@ -717,11 +717,13 @@ fn write_clipboard(owner: HWND, buffers: Vec<(u32, Global)>) -> io::Result<u32> 
         }
         data.0 = null_mut();
     }
+    // Capture our sequence while another process is still excluded from writing.
+    let published = sequence();
     drop(open);
-    if unsafe { GetClipboardOwner() } != owner {
+    if published == 0 || unsafe { GetClipboardOwner() } != owner {
         return Err(clipboard_changed());
     }
-    Ok(sequence())
+    Ok(published)
 }
 
 pub struct TemporaryText {

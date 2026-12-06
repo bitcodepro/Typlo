@@ -1,7 +1,5 @@
 use crate::locale::text as tr;
 use crate::unix_history::{Clip, Entry, History};
-#[cfg(target_os = "macos")]
-use arboard::SetExtApple;
 #[cfg(target_os = "linux")]
 use arboard::SetExtLinux;
 use eframe::egui;
@@ -12,10 +10,190 @@ use std::{
     sync::mpsc,
 };
 
+#[cfg(target_os = "macos")]
+type ClipboardVersion = isize;
+#[cfg(target_os = "linux")]
+type ClipboardVersion = ();
+
+#[cfg(target_os = "macos")]
+fn write_mac_clipboard(
+    board: &objc2_app_kit::NSPasteboard,
+    value: Clip,
+    plain: bool,
+) -> io::Result<ClipboardVersion> {
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::{
+        NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypeHTML, NSPasteboardTypeString,
+        NSPasteboardTypeTIFF,
+    };
+    use objc2_foundation::{NSArray, NSData, NSString, NSURL, ns_string};
+
+    let write_error = || io::Error::other("Could not write clipboard history item");
+    let mut items = Vec::new();
+    match value {
+        Clip::Text { text, html } => {
+            let item = NSPasteboardItem::new();
+            if !item.setString_forType(&NSString::from_str(&text), unsafe {
+                NSPasteboardTypeString
+            }) {
+                return Err(write_error());
+            }
+            if let Some(html) = html.filter(|_| !plain) {
+                let html = format!(
+                    r#"<html><head><meta http-equiv="content-type" content="text/html; charset=utf-8"></head><body>{html}</body></html>"#
+                );
+                if !item
+                    .setString_forType(&NSString::from_str(&html), unsafe { NSPasteboardTypeHTML })
+                {
+                    return Err(write_error());
+                }
+            }
+            items.push(item);
+        }
+        Clip::Files(paths) => {
+            for path in paths.iter().filter_map(|path| path.canonicalize().ok()) {
+                let Some(path) = path.to_str() else {
+                    continue;
+                };
+                let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+                let url = url.absoluteString().ok_or_else(write_error)?;
+                let item = NSPasteboardItem::new();
+                if !item.setString_forType(&url, unsafe { NSPasteboardTypeFileURL }) {
+                    return Err(write_error());
+                }
+                items.push(item);
+            }
+        }
+        Clip::Image(bytes) => {
+            let mut tiff = Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(image(&bytes)?)
+                .write_to(&mut tiff, image::ImageFormat::Tiff)
+                .map_err(io::Error::other)?;
+            let item = NSPasteboardItem::new();
+            if !item.setData_forType(&NSData::from_vec(tiff.into_inner()), unsafe {
+                NSPasteboardTypeTIFF
+            }) {
+                return Err(write_error());
+            }
+            items.push(item);
+        }
+    }
+    let first = items.first().ok_or_else(write_error)?;
+    if !first.setString_forType(ns_string!(""), ns_string!("org.nspasteboard.ConcealedType")) {
+        return Err(write_error());
+    }
+    let objects: Vec<_> = items
+        .into_iter()
+        .map(ProtocolObject::from_retained)
+        .collect();
+    let objects = NSArray::from_retained_slice(&objects);
+    let version = board.clearContents();
+    if !board.writeObjects(&objects) {
+        return Err(write_error());
+    }
+    crate::edit::paste_if_clipboard_unchanged(version, || board.changeCount(), || Ok(()))?;
+    Ok(version)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn history_write_provides_its_pasteboard_version() {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeString};
+    use objc2_foundation::NSString;
+
+    let board = NSPasteboard::pasteboardWithUniqueName();
+    let version = write_mac_clipboard(
+        &board,
+        Clip::Text {
+            text: "selected history".into(),
+            html: Some("<b>selected history</b>".into()),
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(board.changeCount(), version);
+    assert_eq!(
+        board
+            .stringForType(unsafe { NSPasteboardTypeString })
+            .unwrap()
+            .to_string(),
+        "selected history"
+    );
+    assert!(
+        board
+            .stringForType(unsafe { NSPasteboardTypeHTML })
+            .is_some()
+    );
+    assert!(
+        crate::edit::paste_if_clipboard_unchanged(version, || board.changeCount(), || Ok(()))
+            .is_ok()
+    );
+    board.clearContents();
+    assert!(
+        board.setString_forType(&NSString::from_str("later copy"), unsafe {
+            NSPasteboardTypeString
+        })
+    );
+    assert!(
+        crate::edit::paste_if_clipboard_unchanged(
+            version,
+            || board.changeCount(),
+            || panic!("paste would use the later copy"),
+        )
+        .is_err()
+    );
+    board.clearContents();
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn guarded_mac_write_preserves_plain_text_file_lists_and_images() {
+    use objc2_app_kit::{
+        NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeHTML, NSPasteboardTypeTIFF,
+    };
+
+    let board = NSPasteboard::pasteboardWithUniqueName();
+    let text = Clip::Text {
+        text: "plain copy".into(),
+        html: Some("<b>plain copy</b>".into()),
+    };
+    write_mac_clipboard(&board, text, true).unwrap();
+    assert!(
+        board
+            .stringForType(unsafe { NSPasteboardTypeHTML })
+            .is_none()
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let first = directory.path().join("one file.txt");
+    let second = directory.path().join("другой.txt");
+    std::fs::write(&first, b"one").unwrap();
+    std::fs::write(&second, b"two").unwrap();
+    write_mac_clipboard(&board, Clip::Files(vec![first, second]), false).unwrap();
+    let items = board.pasteboardItems().unwrap();
+    assert_eq!(items.count(), 2);
+    assert!(items.iter().all(|item| {
+        item.stringForType(unsafe { NSPasteboardTypeFileURL })
+            .is_some()
+    }));
+
+    let picture = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        2,
+        2,
+        image::Rgba([7, 8, 9, 255]),
+    ));
+    let mut png = Cursor::new(Vec::new());
+    picture.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    write_mac_clipboard(&board, Clip::Image(png.into_inner()), false).unwrap();
+    assert!(board.dataForType(unsafe { NSPasteboardTypeTIFF }).is_some());
+    board.clearContents();
+}
+
 pub fn run(profile: PathBuf, origin: Option<[u32; 2]>) -> Result<(), Box<dyn std::error::Error>> {
     let store = History::open(&profile)?;
     let appearance = crate::locale::load(&profile);
     let move_up = appearance.history_move_to_top;
+    #[cfg(target_os = "linux")]
     let clipboard = arboard::Clipboard::new()?;
     eframe::run_native(
         tr("history.title", "История буфера Typlo"),
@@ -58,18 +236,54 @@ pub fn run(profile: PathBuf, origin: Option<[u32; 2]>) -> Result<(), Box<dyn std
                     }
                     let window = u32::from_le_bytes(message[..4].try_into().unwrap());
                     let pid = u32::from_le_bytes(message[4..].try_into().unwrap());
+                    #[cfg(target_os = "macos")]
+                    if window == crate::unix_clipboard::HISTORY_PASTE_REPLY {
+                        let length = pid as usize;
+                        if length > 2048 {
+                            break;
+                        }
+                        let mut text = vec![0; length];
+                        if stdin.read_exact(&mut text).is_err() {
+                            break;
+                        }
+                        let outcome = if text.is_empty() {
+                            Ok(())
+                        } else {
+                            Err(io::Error::other(
+                                String::from_utf8_lossy(&text).into_owned(),
+                            ))
+                        };
+                        if signal.send(HistoryMessage::PasteResult(outcome)).is_err() {
+                            break;
+                        }
+                        gui.request_repaint();
+                        continue;
+                    }
                     if signal
-                        .send((window != 0 && pid != 0).then_some([window, pid]))
+                        .send(HistoryMessage::Open(
+                            (window != 0 && (cfg!(target_os = "macos") || pid != 0))
+                                .then_some([window, pid]),
+                        ))
                         .is_err()
                     {
                         break;
                     }
                     gui.request_repaint();
                 }
+                #[cfg(target_os = "macos")]
+                if signal
+                    .send(HistoryMessage::PasteResult(Err(io::Error::from(
+                        io::ErrorKind::BrokenPipe,
+                    ))))
+                    .is_ok()
+                {
+                    gui.request_repaint();
+                }
             });
             Ok(Box::new(View {
                 profile,
                 store,
+                #[cfg(target_os = "linux")]
                 clipboard,
                 commands,
                 origin,
@@ -106,14 +320,21 @@ fn focus_history(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
 }
 
+enum HistoryMessage {
+    Open(Option<[u32; 2]>),
+    #[cfg(target_os = "macos")]
+    PasteResult(io::Result<()>),
+}
+
 struct View {
     profile: PathBuf,
     store: History,
+    #[cfg(target_os = "linux")]
     clipboard: arboard::Clipboard,
-    commands: mpsc::Receiver<Option<[u32; 2]>>,
+    commands: mpsc::Receiver<HistoryMessage>,
     origin: Option<[u32; 2]>,
     #[cfg(target_os = "macos")]
-    paste_result: Option<(i64, mpsc::Receiver<io::Result<()>>)>,
+    paste_result: Option<i64>,
     move_up: bool,
     entries: Vec<Entry>,
     viewer: Option<Viewer>,
@@ -190,29 +411,40 @@ fn mac_history_paste_digits_accept_control_and_command_only() {
 }
 
 impl View {
-    fn write_clipboard(&mut self, id: i64, plain: bool) -> io::Result<()> {
+    fn write_clipboard(&mut self, id: i64, plain: bool) -> io::Result<ClipboardVersion> {
         let value = self.store.load(id)?.ok_or_else(|| {
             io::Error::other(tr("rust.errors.entryDeleted", "The entry was deleted"))
         })?;
-        let target = self.clipboard.set().exclude_from_history();
-        match value {
-            Clip::Text {
-                text,
-                html: Some(html),
-            } if !plain => target.html(html, Some(text)),
-            Clip::Text { text, .. } => target.text(text),
-            Clip::Files(paths) => target.file_list(&paths),
-            Clip::Image(bytes) => {
-                let image = image(&bytes)?;
-                let (width, height) = image.dimensions();
-                target.image(arboard::ImageData {
-                    width: width as usize,
-                    height: height as usize,
-                    bytes: image.into_raw().into(),
-                })
-            }
+        #[cfg(target_os = "macos")]
+        {
+            write_mac_clipboard(
+                &objc2_app_kit::NSPasteboard::generalPasteboard(),
+                value,
+                plain,
+            )
         }
-        .map_err(io::Error::other)
+        #[cfg(target_os = "linux")]
+        {
+            let target = self.clipboard.set().exclude_from_history();
+            match value {
+                Clip::Text {
+                    text,
+                    html: Some(html),
+                } if !plain => target.html(html, Some(text)),
+                Clip::Text { text, .. } => target.text(text),
+                Clip::Files(paths) => target.file_list(&paths),
+                Clip::Image(bytes) => {
+                    let image = image(&bytes)?;
+                    let (width, height) = image.dimensions();
+                    target.image(arboard::ImageData {
+                        width: width as usize,
+                        height: height as usize,
+                        bytes: image.into_raw().into(),
+                    })
+                }
+            }
+            .map_err(io::Error::other)
+        }
     }
 
     fn paste(&mut self, id: i64, plain: bool, ui: &egui::Ui) -> io::Result<bool> {
@@ -220,19 +452,21 @@ impl View {
         if self.paste_result.is_some() {
             return Ok(true);
         }
+        #[cfg(target_os = "macos")]
+        let version = self.write_clipboard(id, plain)?;
+        #[cfg(target_os = "linux")]
         self.write_clipboard(id, plain)?;
         #[cfg(target_os = "macos")]
-        if let Some([_, pid]) = self.origin.filter(|[_, pid]| *pid != std::process::id()) {
+        if let Some([generation, pid]) = self.origin.filter(|[_, pid]| *pid != std::process::id()) {
+            use std::io::Write;
             crate::restore_edit_origin(pid as usize)?;
-            let (send, receive) = mpsc::channel();
-            let ctx = ui.ctx().clone();
-            std::thread::Builder::new()
-                .name("typlo-history-paste".into())
-                .spawn(move || {
-                    let _ = send.send(crate::macos::paste_history(pid));
-                    ctx.request_repaint();
-                })?;
-            self.paste_result = Some((id, receive));
+            let mut request = [0; 12];
+            request[..4].copy_from_slice(&generation.to_le_bytes());
+            request[4..].copy_from_slice(&(version as i64).to_le_bytes());
+            let mut request_pipe = std::io::stdout().lock();
+            request_pipe.write_all(&request)?;
+            request_pipe.flush()?;
+            self.paste_result = Some(id);
             return Ok(true);
         }
         #[cfg(target_os = "linux")]
@@ -265,35 +499,26 @@ impl View {
         self.search = Some(receive);
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
-        #[cfg(target_os = "macos")]
-        if let Some((id, receive)) = &self.paste_result {
-            let result = match receive.try_recv() {
-                Ok(result) => Some(result),
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    Some(Err(io::Error::other("Paste worker stopped")))
-                }
-                Err(mpsc::TryRecvError::Empty) => None,
-            };
-            if let Some(result) = result {
-                let id = *id;
-                self.paste_result = None;
-                match result {
-                    Ok(()) => {
-                        self.origin = None;
-                        let _ = self.store.touch(id, self.move_up);
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    Err(error) => {
-                        crate::runtime_error!("Clipboard history could not paste: {error}");
-                        self.status = format!(
-                            "Could not paste into the original app: {error}. The item is on the clipboard."
-                        );
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    }
-                }
+    #[cfg(target_os = "macos")]
+    fn finish_paste(&mut self, result: io::Result<()>, ctx: &egui::Context) {
+        let Some(id) = self.paste_result.take() else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                self.origin = None;
+                let _ = self.store.touch(id, self.move_up);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(error) => {
+                crate::runtime_error!("Clipboard history could not paste: {error}");
+                self.status = format!("Could not paste into the original app: {error}.");
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
         if let Some(search) = &self.search
             && let Ok(result) = search.try_recv()
         {
@@ -468,39 +693,50 @@ impl eframe::App for View {
         [0.; 4]
     }
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if let Ok(command) = self.commands.try_recv() {
-            if command.is_some_and(|[_, pid]| pid != std::process::id()) {
-                self.origin = command;
-                self.focus_search = true;
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                focus_history(ui.ctx());
-                self.refresh = true;
-            } else {
-                match self
-                    .store
-                    .previous()
-                    .and_then(|id| id.map(|id| self.paste(id, false, ui)).transpose())
+        match self.commands.try_recv() {
+            #[cfg(target_os = "macos")]
+            Ok(HistoryMessage::PasteResult(outcome)) => self.finish_paste(outcome, ui.ctx()),
+            Ok(HistoryMessage::Open(command)) => {
+                if let Some([window, pid]) = command
+                    .filter(|[_, pid]| cfg!(target_os = "macos") || *pid != std::process::id())
                 {
-                    Ok(Some(true)) => self.status.clear(),
-                    Ok(Some(false)) => {
-                        self.status = tr(
-                            "rust.history.previousCopied",
-                            "Предыдущая запись скопирована",
-                        )
-                        .into()
+                    #[cfg(target_os = "macos")]
+                    {
+                        self.paste_result = None;
                     }
-                    Ok(None) => {
-                        self.status = tr(
-                            "rust.history.previousMissing",
-                            "Предыдущая запись отсутствует",
-                        )
-                        .into()
+                    self.origin = (pid != 0 && pid != std::process::id()).then_some([window, pid]);
+                    self.focus_search = true;
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    focus_history(ui.ctx());
+                    self.refresh = true;
+                } else {
+                    match self
+                        .store
+                        .previous()
+                        .and_then(|id| id.map(|id| self.paste(id, false, ui)).transpose())
+                    {
+                        Ok(Some(true)) => self.status.clear(),
+                        Ok(Some(false)) => {
+                            self.status = tr(
+                                "rust.history.previousCopied",
+                                "Предыдущая запись скопирована",
+                            )
+                            .into()
+                        }
+                        Ok(None) => {
+                            self.status = tr(
+                                "rust.history.previousMissing",
+                                "Предыдущая запись отсутствует",
+                            )
+                            .into()
+                        }
+                        Err(error) => self.status = error.to_string(),
                     }
-                    Err(error) => self.status = error.to_string(),
+                    self.refresh = true;
                 }
-                self.refresh = true;
             }
+            Err(_) => {}
         }
         if self.refresh {
             self.refresh(ui.ctx());

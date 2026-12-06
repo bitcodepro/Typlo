@@ -16,6 +16,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "mac_history.rs"]
+mod history;
 #[path = "mac_input.rs"]
 mod input;
 #[path = "mac_tray.rs"]
@@ -645,26 +647,6 @@ pub(crate) fn history_origin() -> Option<[u32; 2]> {
     let app = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()?;
     let pid = u32::try_from(app.processIdentifier()).ok()?;
     (pid != 0 && pid != std::process::id()).then_some([pid, pid])
-}
-
-#[cfg(feature = "gui")]
-pub(crate) fn paste_history(pid: u32) -> io::Result<()> {
-    let deadline = Instant::now() + Duration::from_millis(1200);
-    let pid = i32::try_from(pid).map_err(io::Error::other)?;
-    let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
-    loop {
-        if workspace
-            .frontmostApplication()
-            .is_some_and(|app| app.processIdentifier() == pid)
-            && input::paste_modifiers_released()
-        {
-            return input::paste_to(pid);
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(8));
-    }
 }
 
 fn status(value: i32) -> io::Result<()> {
