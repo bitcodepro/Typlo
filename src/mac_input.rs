@@ -705,11 +705,12 @@ fn process(
         } else {
             200
         };
-        match receiver.recv_timeout(Duration::from_millis(wait)) {
+        let wait = Duration::from_millis(wait);
+        let receive_wait = history.poll_interval().map_or(wait, |poll| wait.min(poll));
+        match receiver.recv_timeout(receive_wait) {
             Ok(Message::DismissUnfocusedHistory) => {
-                if let Some([_, foreground]) = super::history_origin()
-                    && let Err(error) = history.dismiss_if_unfocused(foreground)
-                {
+                let foreground = super::history_origin().map(|[_, pid]| pid);
+                if let Err(error) = history.dismiss(foreground) {
                     crate::runtime_error!("Typlo clipboard dismissal: {error}");
                 }
             }
@@ -724,7 +725,7 @@ fn process(
                 generation,
                 version,
             }) => {
-                if let Err(error) = history.paste(&editor, child, generation, version) {
+                if let Err(error) = history.request_paste(child, generation, version) {
                     crate::runtime_error!("Typlo clipboard reply: {error}");
                 }
             }
@@ -873,7 +874,9 @@ fn process(
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-            Err(mpsc::RecvTimeoutError::Timeout) if !settings.applications.is_empty() => {
+            Err(mpsc::RecvTimeoutError::Timeout)
+                if receive_wait == wait && !settings.applications.is_empty() =>
+            {
                 editor.guard = None;
                 if let Ok(process) = editor.process()
                     && process != foreground
@@ -887,6 +890,9 @@ fn process(
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if let Err(error) = history.poll_paste(&editor) {
+            crate::runtime_error!("Typlo clipboard reply: {error}");
         }
         if let Some((pid, sequence, time)) = automatic
             && Instant::now() >= time

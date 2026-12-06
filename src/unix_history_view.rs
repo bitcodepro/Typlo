@@ -261,7 +261,8 @@ pub fn run(profile: PathBuf, origin: Option<[u32; 2]>) -> Result<(), Box<dyn std
                     }
                     if signal
                         .send(HistoryMessage::Open(
-                            (window != 0 && pid != 0).then_some([window, pid]),
+                            (window != 0 && (cfg!(target_os = "macos") || pid != 0))
+                                .then_some([window, pid]),
                         ))
                         .is_err()
                     {
@@ -696,8 +697,14 @@ impl eframe::App for View {
             #[cfg(target_os = "macos")]
             Ok(HistoryMessage::PasteResult(outcome)) => self.finish_paste(outcome, ui.ctx()),
             Ok(HistoryMessage::Open(command)) => {
-                if let Some([window, pid]) = command.filter(|[_, pid]| *pid != std::process::id()) {
-                    self.origin = Some([window, pid]);
+                if let Some([window, pid]) = command
+                    .filter(|[_, pid]| cfg!(target_os = "macos") || *pid != std::process::id())
+                {
+                    #[cfg(target_os = "macos")]
+                    {
+                        self.paste_result = None;
+                    }
+                    self.origin = (pid != 0 && pid != std::process::id()).then_some([window, pid]);
                     self.focus_search = true;
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::Visible(true));

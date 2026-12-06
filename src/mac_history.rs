@@ -3,11 +3,12 @@ use super::AxEditor;
 use super::{AXUIElementGetPid, Cf, input, status};
 use crate::unix_clipboard::{DISMISS_HISTORY, HISTORY_PASTE_REPLY, history_command};
 #[cfg(feature = "gui")]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use std::{
     io::{self, Read, Write},
     path::Path,
     process::{Child, Stdio},
+    time::Duration,
 };
 
 #[derive(Default)]
@@ -17,6 +18,20 @@ pub(super) struct History {
     generation: u32,
     #[cfg(feature = "gui")]
     target: Option<HistoryTarget>,
+    #[cfg(feature = "gui")]
+    pending: Option<PendingPaste>,
+}
+
+#[cfg(feature = "gui")]
+const PASTE_POLL_INTERVAL: Duration = Duration::from_millis(8);
+#[cfg(feature = "gui")]
+const PASTE_TIMEOUT: Duration = Duration::from_millis(1200);
+
+#[cfg(feature = "gui")]
+struct PendingPaste {
+    version: isize,
+    next_check: Instant,
+    deadline: Instant,
 }
 
 pub(super) struct Opening {
@@ -64,13 +79,15 @@ impl History {
 
         #[cfg(feature = "gui")]
         {
+            self.pending = None;
             self.target = opening.target;
         }
         self.origin = pid;
         self.generation = (self.generation % (u32::MAX - 2)) + 1;
         let origin = pid.map(|pid| [self.generation, pid]);
         if open {
-            let [generation, pid] = origin.unwrap_or_default();
+            // A nonzero generation starts a new session even without a paste target.
+            let [generation, pid] = [self.generation, pid.unwrap_or_default()];
             let frame = [generation.to_le_bytes(), pid.to_le_bytes()].concat();
             match self.send(&frame) {
                 Ok(()) => return Ok(()),
@@ -104,32 +121,74 @@ impl History {
         Ok(())
     }
 
-    pub fn paste(
+    pub fn request_paste(
         &mut self,
-        editor: &AxEditor,
         child_pid: u32,
         generation: u32,
         version: isize,
     ) -> io::Result<()> {
-        let Some(child) = self.child.as_mut().filter(|child| child.id() == child_pid) else {
+        if generation != self.generation
+            || self
+                .child
+                .as_ref()
+                .is_none_or(|child| child.id() != child_pid)
+        {
             return Ok(());
-        };
-        #[cfg(not(feature = "gui"))]
-        let result: io::Result<()> = {
-            let _ = (editor, child, generation, version);
-            Err(io::Error::from(io::ErrorKind::Unsupported))
-        };
+        }
         #[cfg(feature = "gui")]
-        let result = if generation != self.generation {
-            Err(crate::edit::paste_origin_changed())
-        } else if let Some(original) = self.target.as_ref() {
-            paste_history(editor, original, version, child)
-        } else {
-            Err(io::Error::other(crate::locale::text(
-                "rust.errors.originUnavailable",
-                "The original window is unavailable",
-            )))
-        };
+        {
+            if self.target.is_none() {
+                return self.reply_to_paste(Err(io::Error::other(crate::locale::text(
+                    "rust.errors.originUnavailable",
+                    "The original window is unavailable",
+                ))));
+            }
+            if self.pending.is_none() {
+                let now = Instant::now();
+                self.pending = Some(PendingPaste {
+                    version,
+                    next_check: now + PASTE_POLL_INTERVAL,
+                    deadline: now + PASTE_TIMEOUT,
+                });
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "gui"))]
+        {
+            let _ = version;
+            self.reply_to_paste(Err(io::ErrorKind::Unsupported.into()))
+        }
+    }
+
+    pub fn poll_interval(&self) -> Option<Duration> {
+        #[cfg(feature = "gui")]
+        if let Some(pending) = &self.pending {
+            return Some(pending.next_check.saturating_duration_since(Instant::now()));
+        }
+        None
+    }
+
+    pub fn poll_paste(&mut self, editor: &AxEditor) -> io::Result<()> {
+        #[cfg(not(feature = "gui"))]
+        let _ = editor;
+        #[cfg(feature = "gui")]
+        if let Some(pending) = &mut self.pending {
+            let now = Instant::now();
+            if now >= pending.next_check {
+                let result = match (self.child.as_mut(), self.target.as_ref()) {
+                    (Some(child), Some(target)) => pending.poll(now, editor, child, target),
+                    _ => Some(Err(io::ErrorKind::Interrupted.into())),
+                };
+                if let Some(result) = result {
+                    self.pending = None;
+                    return self.reply_to_paste(result);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reply_to_paste(&mut self, result: io::Result<()>) -> io::Result<()> {
         let text = result
             .err()
             .map_or_else(String::new, |error| error.to_string());
@@ -144,12 +203,21 @@ impl History {
         }
     }
 
-    pub fn dismiss_if_unfocused(&mut self, foreground: u32) -> io::Result<()> {
-        if self.origin == Some(foreground)
-            && let Some(child) = self.child.as_mut()
-            && child.id() != foreground
+    pub fn dismiss(&mut self, foreground: Option<u32>) -> io::Result<()> {
+        #[cfg(feature = "gui")]
+        let was_pasting = self.pending.take().is_some();
+        #[cfg(not(feature = "gui"))]
+        let was_pasting = false;
+        if let Some(child) = self.child.as_mut()
+            && (was_pasting
+                || foreground.is_some_and(|pid| self.origin == Some(pid) && child.id() != pid))
             && child.try_wait()?.is_none()
         {
+            self.origin = None;
+            #[cfg(feature = "gui")]
+            {
+                self.target = None;
+            }
             match self.send(&DISMISS_HISTORY) {
                 Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
                 result => result?,
@@ -200,35 +268,53 @@ fn history_target(editor: &AxEditor, pid: i32) -> io::Result<HistoryTarget> {
 }
 
 #[cfg(feature = "gui")]
-fn paste_history(
-    editor: &AxEditor,
-    original: &HistoryTarget,
-    version: isize,
-    child: &mut Child,
-) -> io::Result<()> {
-    let deadline = Instant::now() + Duration::from_millis(1200);
-    let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
-    loop {
-        if child.try_wait()?.is_some() {
-            return Err(io::ErrorKind::Interrupted.into());
+impl PendingPaste {
+    fn poll(
+        &mut self,
+        now: Instant,
+        editor: &AxEditor,
+        child: &mut Child,
+        original: &HistoryTarget,
+    ) -> Option<io::Result<()>> {
+        match child.try_wait() {
+            Ok(None) => {}
+            Ok(Some(_)) => return Some(Err(io::ErrorKind::Interrupted.into())),
+            Err(error) => return Some(Err(error)),
         }
-        if workspace
-            .frontmostApplication()
-            .is_some_and(|app| app.processIdentifier() == original.pid)
-            && input::paste_modifiers_released()
-        {
-            let current = history_target(editor, original.pid)
-                .map_err(|_| crate::edit::paste_origin_changed())?;
-            crate::edit::verify_paste_target(original, &current)?;
-            if child.try_wait()?.is_some() {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            return input::paste_to(original.pid, version);
+        self.poll_when_ready(
+            now,
+            || {
+                input::paste_modifiers_released()
+                    && objc2_app_kit::NSWorkspace::sharedWorkspace()
+                        .frontmostApplication()
+                        .is_some_and(|app| app.processIdentifier() == original.pid)
+            },
+            |version| {
+                let current = history_target(editor, original.pid)
+                    .map_err(|_| crate::edit::paste_origin_changed())?;
+                crate::edit::verify_paste_target(original, &current)?;
+                if child.try_wait()?.is_some() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                input::paste_to(original.pid, version)
+            },
+        )
+    }
+
+    fn poll_when_ready(
+        &mut self,
+        now: Instant,
+        ready: impl FnOnce() -> bool,
+        paste: impl FnOnce(isize) -> io::Result<()>,
+    ) -> Option<io::Result<()>> {
+        if now >= self.deadline {
+            return Some(Err(io::ErrorKind::TimedOut.into()));
         }
-        if Instant::now() >= deadline {
-            return Err(io::ErrorKind::Interrupted.into());
+        if ready() {
+            return Some(paste(self.version));
         }
-        std::thread::sleep(Duration::from_millis(8));
+        self.next_check = self.deadline.min(now + PASTE_POLL_INTERVAL);
+        None
     }
 }
 
@@ -250,8 +336,8 @@ fn only_the_original_foreground_app_dismisses_an_unfocused_history() {
         origin: Some(origin),
         ..History::default()
     };
-    history.dismiss_if_unfocused(child_pid).unwrap();
-    history.dismiss_if_unfocused(origin).unwrap();
+    history.dismiss(Some(child_pid)).unwrap();
+    history.dismiss(Some(origin)).unwrap();
 
     let mut child = history.child.take().unwrap();
     drop(child.stdin.take());
@@ -264,4 +350,77 @@ fn only_the_original_foreground_app_dismisses_an_unfocused_history() {
         .unwrap();
     assert!(child.wait().unwrap().success());
     assert_eq!(commands, crate::unix_clipboard::DISMISS_HISTORY);
+}
+
+#[cfg(all(test, feature = "gui"))]
+#[test]
+fn pending_paste_yields_until_ready_or_timed_out() {
+    let now = Instant::now();
+    let mut pending = PendingPaste {
+        version: 17,
+        next_check: now,
+        deadline: now + PASTE_TIMEOUT,
+    };
+    assert!(
+        pending
+            .poll_when_ready(now, || false, |_| panic!("paste must wait for focus"))
+            .is_none()
+    );
+    assert_eq!(pending.next_check, now + PASTE_POLL_INTERVAL);
+    assert!(
+        pending
+            .poll_when_ready(
+                pending.next_check,
+                || true,
+                |version| {
+                    assert_eq!(version, 17);
+                    Ok(())
+                }
+            )
+            .unwrap()
+            .is_ok()
+    );
+    assert_eq!(
+        pending
+            .poll_when_ready(now + PASTE_TIMEOUT, || true, |_| panic!("paste expired"))
+            .unwrap()
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::TimedOut
+    );
+}
+
+#[cfg(all(test, feature = "gui"))]
+#[test]
+fn escape_cancels_a_waiting_paste_even_if_the_original_app_is_not_focused() {
+    let child = std::process::Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let now = Instant::now();
+    let mut history = History {
+        origin: Some(child.id().saturating_add(1)),
+        child: Some(child),
+        pending: Some(PendingPaste {
+            version: 17,
+            next_check: now + PASTE_POLL_INTERVAL,
+            deadline: now + PASTE_TIMEOUT,
+        }),
+        ..History::default()
+    };
+
+    history.dismiss(None).unwrap();
+    assert!(history.poll_interval().is_none());
+    let mut child = history.child.take().unwrap();
+    drop(child.stdin.take());
+    let mut frame = Vec::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut frame)
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(frame, DISMISS_HISTORY);
 }
