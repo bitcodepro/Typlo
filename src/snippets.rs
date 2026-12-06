@@ -43,7 +43,7 @@ impl Snippet {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Template {
     pub text: String,
     pub caret: Option<usize>,
