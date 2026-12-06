@@ -11,9 +11,22 @@ The baseline is Typlo C# v0.5.14 at commit `a0b9a89269cc61f89ac86144e8a497decd63
 | Screenshots and editor | Windows supports rectangular and free-form capture, separate clipboard and JPEG actions, reopening the latest screenshot, and drawing tools. JPEGs use 100% quality, and capture displays a bright outline without dimming the screen. Multi-monitor capture still needs a live test. |
 | Settings and updates | Settings follow the original order and default to English and the system theme. Settings JSON supports the C# format in both directions, and full Rust backups can import C# archives. Windows history import can read the old encrypted database in the same user's context. End-to-end GitHub updates require a published Rust package. |
 
+## macOS and Windows feature comparison
+
+| Area | macOS status compared with Windows |
+| --- | --- |
+| Image editor | The global image shortcut, View on an image in history, and Edit last screenshot use the same editor on both platforms. The editor shares zoom, pan, navigation, drawing tools, undo, redo, copy, and JPEG export. |
+| Screen capture | Both platforms can copy or save a rectangular capture. Freehand capture and the capture commands in the tray menu are available on Windows. |
+| Clipboard history | Both platforms have search, pins, numbered paste, plain-text paste, and an image preview. macOS lacks OCR, editing a saved text entry, and the Windows shortcut for pasting the previous item directly. macOS image records store the image without companion text or multiple formats. |
+| Clipboard sharing | The Computers tab and transfer to another machine on the local network are available on Windows. |
+| Snippet picker | macOS supports searching, inserting, and filling parameters from existing profiles. Windows also supports pinned snippets, arrow-key selection, and enabling parameters in Settings. |
+| On-screen drawing | Both platforms have a configurable mouse gesture and wheel control for thickness. The Windows digit presets for brush thickness are absent on macOS. |
+| Text and diagnostics | Both platforms use the same layout and spelling logic, dictionary, rules, and application exclusions. Field access and verified replacement depend on the OS adapter. Windows also has a dedicated Diagnostics tab for field checks and recent correction attempts. macOS has the Log tab. |
+| Desktop integration | Both platforms have per-user startup, backups, and in-app updates. macOS uses its menu bar and OS permissions and ships an Apple Silicon app bundle. Windows ships an installer and portable ZIP. |
+
 ## Known differences
 
-- macOS arm64 is cross-compiled. Startup, pasting into the original window, and menu behavior still need verification on a Mac.
+- Retest focus-sensitive actions in the actual target editors on each platform, including switching documents while waiting to paste.
 - The Unix history window follows the original dimensions and structure. Cursor placement, work-area handling, and menu appearance need further checks on Linux and macOS. Global shortcuts and pasting on Wayland depend on the compositor.
 - The review covered the functions and scenarios above. A pixel-by-pixel comparison of all Avalonia and egui screens is still pending.
 

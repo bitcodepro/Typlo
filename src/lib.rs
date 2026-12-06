@@ -52,7 +52,7 @@ mod update_package;
 
 #[cfg(feature = "gui")]
 pub mod capture;
-#[cfg(all(windows, feature = "gui"))]
+#[cfg(all(any(windows, target_os = "macos"), feature = "gui"))]
 pub mod capture_view;
 #[cfg(all(windows, feature = "gui"))]
 pub mod history_view;

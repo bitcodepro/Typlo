@@ -113,6 +113,18 @@ pub struct History {
 
 impl History {
     pub fn open(profile: &Path) -> io::Result<Self> {
+        Self::open_with_key(profile, platform_key)
+    }
+
+    #[cfg(all(test, target_os = "macos", feature = "gui"))]
+    pub(crate) fn open_test(profile: &Path) -> io::Result<Self> {
+        Self::open_with_key(profile, |_, _| Ok([42; 32]))
+    }
+
+    fn open_with_key(
+        profile: &Path,
+        key: impl Fn(&Path, bool) -> io::Result<[u8; 32]>,
+    ) -> io::Result<Self> {
         fs::create_dir_all(profile)?;
         let mut db = Connection::open(profile.join("history.sqlite3")).map_err(io::Error::other)?;
         db.busy_timeout(Duration::from_secs(3))
@@ -148,14 +160,14 @@ impl History {
                 .map_err(io::Error::other)
         };
         let key = if populated(&db)? {
-            platform_key(profile, false)?
+            key(profile, false)?
         } else {
             // An empty history may need a new key; the write lock makes sure only
             // one process creates it.
             let lock = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(io::Error::other)?;
-            let key = platform_key(profile, !populated(&lock)?)?;
+            let key = key(profile, !populated(&lock)?)?;
             lock.commit().map_err(io::Error::other)?;
             key
         };
@@ -392,7 +404,9 @@ impl History {
     }
 
     #[cfg(feature = "gui")]
-    pub fn clear_unpinned(&self) -> io::Result<()> {
+    pub fn clear_unpinned(&self, _profile: &Path) -> io::Result<()> {
+        #[cfg(all(target_os = "macos", feature = "gui"))]
+        crate::capture::forget_last(_profile)?;
         self.db
             .execute("DELETE FROM clips WHERE pinned=0", [])
             .map(|_| ())
@@ -406,7 +420,7 @@ impl History {
         Ok(())
     }
 
-    fn seal(&self, bytes: &[u8]) -> io::Result<Vec<u8>> {
+    pub(crate) fn seal(&self, bytes: &[u8]) -> io::Result<Vec<u8>> {
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).map_err(random_error)?;
         let payload = Aes256Gcm::new((&self.key).into())
@@ -418,7 +432,7 @@ impl History {
         Ok(output)
     }
 
-    fn unseal(&self, bytes: &[u8]) -> io::Result<Vec<u8>> {
+    pub(crate) fn unseal(&self, bytes: &[u8]) -> io::Result<Vec<u8>> {
         let (nonce, bytes) = bytes
             .split_at_checked(12)
             .ok_or_else(|| io::Error::other("Invalid clipboard ciphertext"))?;

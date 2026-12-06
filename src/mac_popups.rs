@@ -1,8 +1,4 @@
-use crate::{
-    locale::text as tr,
-    snippets::Snippet,
-    unix_history::{Clip, History},
-};
+use crate::{locale::text as tr, snippets::Snippet};
 use eframe::egui;
 use std::{
     io::{self, Read, Write},
@@ -26,28 +22,15 @@ pub fn snippet_error(message: &str) {
     }
 }
 
-pub fn run(profile: PathBuf, mode: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run_snippets(profile: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let settings = crate::locale::load(&profile);
-    let snippets = mode == "--snippet-menu";
-    let (title, viewport) = if snippets {
-        (tr("rust.snippet.menu", "Open snippet menu"), [440., 340.])
-    } else {
-        (
-            tr("rust.clipboardImages.title", "Clipboard images"),
-            [620., 460.],
-        )
-    };
-    let origin = if snippets {
-        serde_json::from_reader(io::stdin().lock().take(256))?
-    } else {
-        0
-    };
+    let origin = serde_json::from_reader(io::stdin().lock().take(256))?;
     eframe::run_native(
-        title,
+        tr("rust.snippet.menu", "Open snippet menu"),
         eframe::NativeOptions {
             renderer: eframe::Renderer::Glow,
             viewport: crate::appearance::window()
-                .with_inner_size(viewport)
+                .with_inner_size([440., 340.])
                 .with_always_on_top()
                 .with_taskbar(false),
             event_loop_builder: Some(Box::new(|builder| {
@@ -62,125 +45,22 @@ pub fn run(profile: PathBuf, mode: &str) -> Result<(), Box<dyn std::error::Error
             crate::appearance::configure(&creation.egui_ctx);
             crate::locale::theme(&creation.egui_ctx, settings.ui_theme);
             crate::locale::fonts(&creation.egui_ctx, &settings.ui_language);
-            if snippets {
-                Ok(Box::new(Snippets {
-                    snippets: settings.snippets.clone(),
-                    origin,
-                    query: String::new(),
-                    parameters: None,
-                    error: String::new(),
-                    focus: true,
-                }))
-            } else {
-                let store = History::open(&profile)?;
-                let ids = store.image_ids()?;
-                let mut gallery = Gallery {
-                    store,
-                    ids,
-                    index: None,
-                    image: None,
-                };
-                gallery.navigate(&creation.egui_ctx, 0, true);
-                Ok(Box::new(gallery))
-            }
+            Ok(Box::new(Snippets {
+                snippets: settings.snippets,
+                origin,
+                query: String::new(),
+                parameters: None,
+                error: String::new(),
+                focus: true,
+            }))
         }),
     )?;
     Ok(())
 }
 
-struct Gallery {
-    store: History,
-    ids: Vec<i64>,
-    index: Option<usize>,
-    image: Option<egui::TextureHandle>,
-}
-
-impl Gallery {
-    fn navigate(&mut self, ctx: &egui::Context, first: usize, forward: bool) {
-        let mut index = first;
-        while let Some(id) = self.ids.get(index) {
-            if let Ok(Some(Clip::Image(bytes))) = self.store.load(*id)
-                && let Ok(image) = crate::unix_history_view::image(&bytes)
-            {
-                self.index = Some(index);
-                self.image = Some(ctx.load_texture(
-                    "clipboard-preview",
-                    egui::ColorImage::from_rgba_unmultiplied(
-                        [image.width() as usize, image.height() as usize],
-                        image.as_raw(),
-                    ),
-                    egui::TextureOptions::LINEAR,
-                ));
-                return;
-            }
-            if forward {
-                index += 1;
-            } else if let Some(previous) = index.checked_sub(1) {
-                index = previous;
-            } else {
-                break;
-            }
-        }
-    }
-}
-
 fn close_on_escape(ui: &egui::Ui) {
     if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-    }
-}
-
-impl eframe::App for Gallery {
-    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        crate::appearance::clear_color(visuals)
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        close_on_escape(ui);
-        crate::appearance::page(ui, |ui| {
-            if let Some(index) = self.index {
-                let (previous, next) = ui
-                    .horizontal(|ui| {
-                        let previous = ui
-                            .add_enabled(
-                                index > 0,
-                                egui::Button::new(tr(
-                                    "rust.clipboardImages.previous",
-                                    "Previous image",
-                                )),
-                            )
-                            .clicked();
-                        let next = ui
-                            .add_enabled(
-                                index + 1 < self.ids.len(),
-                                egui::Button::new(tr("rust.clipboardImages.next", "Next image")),
-                            )
-                            .clicked();
-                        (previous, next)
-                    })
-                    .inner;
-                if index > 0
-                    && (previous || ui.input(|input| input.key_pressed(egui::Key::ArrowLeft)))
-                {
-                    self.navigate(ui.ctx(), index - 1, false);
-                }
-                if next || ui.input(|input| input.key_pressed(egui::Key::ArrowRight)) {
-                    self.navigate(ui.ctx(), index + 1, true);
-                }
-                if let Some(image) = &self.image {
-                    ui.add(
-                        egui::Image::new(image)
-                            .max_size(ui.available_size())
-                            .shrink_to_fit(),
-                    );
-                }
-            } else {
-                ui.label(tr(
-                    "rust.clipboardImages.empty",
-                    "No viewable image found in clipboard history.",
-                ));
-            }
-        });
     }
 }
 

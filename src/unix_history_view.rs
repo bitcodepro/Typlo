@@ -602,6 +602,20 @@ impl View {
                 self.refresh = true;
             }
             Action::View(id) => {
+                #[cfg(target_os = "macos")]
+                if self
+                    .entries
+                    .iter()
+                    .any(|entry| entry.id == id && entry.kind == 2)
+                {
+                    let mut editor =
+                        crate::capture_view::open_clipboard_images(&self.profile, Some(id))?;
+                    std::thread::spawn(move || {
+                        let _ = editor.wait();
+                    });
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    return Ok(());
+                }
                 let value = self.store.load(id)?.ok_or_else(|| {
                     io::Error::other(tr("history.notFound", "This item is no longer in history"))
                 })?;

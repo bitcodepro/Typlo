@@ -115,7 +115,9 @@ pub fn remember(image: &RgbaImage, profile: &Path) -> io::Result<()> {
         .map_err(io::Error::other)?;
     #[cfg(windows)]
     let png = crate::windows::history::protect(&png.into_inner())?;
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let png = screenshot_history(profile)?.seal(&png.into_inner())?;
+    #[cfg(not(any(windows, target_os = "macos")))]
     let png = png.into_inner();
     write_atomically(&last_screenshot(profile), |writer| writer.write_all(&png))
 }
@@ -123,7 +125,7 @@ pub fn remember(image: &RgbaImage, profile: &Path) -> io::Result<()> {
 pub fn load_last(profile: &Path) -> io::Result<RgbaImage> {
     let path = last_screenshot(profile);
     let (path, protected) = if path.try_exists()? {
-        (path, cfg!(windows))
+        (path, cfg!(any(windows, target_os = "macos")))
     } else {
         (profile.join("latest-screenshot.png"), false)
     };
@@ -137,7 +139,13 @@ pub fn load_last(profile: &Path) -> io::Result<RgbaImage> {
     } else {
         png
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let png = if protected {
+        screenshot_history(profile)?.unseal(&png)?
+    } else {
+        png
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = protected;
     let reader = || image::ImageReader::with_format(io::Cursor::new(&png), image::ImageFormat::Png);
     let (width, height) = reader().into_dimensions().map_err(io::Error::other)?;
@@ -150,12 +158,22 @@ pub fn load_last(profile: &Path) -> io::Result<RgbaImage> {
 fn last_screenshot(profile: &Path) -> std::path::PathBuf {
     profile.join(if cfg!(windows) {
         "latest-screenshot.png.dpapi"
+    } else if cfg!(target_os = "macos") {
+        "latest-screenshot.png.encrypted"
     } else {
         "latest-screenshot.png"
     })
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+fn screenshot_history(profile: &Path) -> io::Result<crate::unix_history::History> {
+    #[cfg(test)]
+    return crate::unix_history::History::open_test(profile);
+    #[cfg(not(test))]
+    crate::unix_history::History::open(profile)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn forget_last(profile: &Path) -> io::Result<()> {
     // Older previews also accepted an unencrypted original as a fallback.
     for path in [
@@ -364,7 +382,7 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn clearing_history_removes_current_and_legacy_last_capture() {
         let fixture = tempfile::tempdir().unwrap();
@@ -373,7 +391,10 @@ mod tests {
         source
             .save(fixture.path().join("latest-screenshot.png"))
             .unwrap();
+        #[cfg(windows)]
         let history = crate::windows::history::History::open(fixture.path()).unwrap();
+        #[cfg(target_os = "macos")]
+        let history = screenshot_history(fixture.path()).unwrap();
         history.clear_unpinned(fixture.path()).unwrap();
         assert_eq!(
             load_last(fixture.path()).unwrap_err().kind(),
