@@ -16,6 +16,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "mac_drawing.rs"]
+mod drawing;
 #[path = "mac_input.rs"]
 mod input;
 #[path = "mac_tray.rs"]
@@ -379,6 +381,24 @@ fn target(value: &str, groups: &[Language], active: Option<Language>) -> io::Res
         .ok_or_else(unsupported)
 }
 
+struct InterruptedInsertion<T> {
+    start: usize,
+    confirmed: Snapshot<T>,
+    sent: Snapshot<T>,
+}
+
+impl<T: Eq> InterruptedInsertion<T> {
+    fn inserted_range(&self, current: &Snapshot<T>) -> Option<Range<usize>> {
+        if (current == &self.confirmed || current == &self.sent)
+            && current.selection.is_empty()
+            && current.selection.start > self.start
+        {
+            return Some(self.start..current.selection.start);
+        }
+        None
+    }
+}
+
 struct AxEditor {
     system: Cf,
     focus_attribute: Cf,
@@ -391,6 +411,7 @@ struct AxEditor {
     guard: Option<(Arc<AtomicUsize>, usize)>,
     recent: Option<String>,
     lease: Option<input::EditLease>,
+    interrupted_insertion: Option<InterruptedInsertion<Cf>>,
 }
 
 impl AxEditor {
@@ -415,6 +436,7 @@ impl AxEditor {
             guard: None,
             recent: None,
             lease: None,
+            interrupted_insertion: None,
         })
     }
 
@@ -430,6 +452,54 @@ impl AxEditor {
         self.guard
             .as_ref()
             .is_none_or(|(current, expected)| current.load(Ordering::Acquire) == *expected)
+    }
+
+    fn can_set(&self, target: &Cf, attribute: &Cf) -> bool {
+        let mut writable = 0;
+        (unsafe { AXUIElementIsAttributeSettable(target.get(), attribute.get(), &mut writable) })
+            == 0
+            && writable != 0
+    }
+
+    fn wait_for_edit(&mut self, expected: &Snapshot<Cf>, before: &Snapshot<Cf>) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_millis(75);
+        loop {
+            if !self.lease.as_ref().is_none_or(input::EditLease::quiet) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let current = self.snapshot()?;
+            if current == *expected {
+                return Ok(());
+            }
+            if current != *before || Instant::now() >= deadline {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn undo_interrupted_insertion(&mut self) -> io::Result<bool> {
+        let Some(recovery) = self.interrupted_insertion.take() else {
+            return Ok(false);
+        };
+        let result = (|| {
+            let current = self.snapshot()?;
+            let Some(range) = recovery.inserted_range(&current) else {
+                return Ok(false);
+            };
+            let mut expected = current.clone();
+            expected.document.drain(range.clone());
+            expected.selection = range.start..range.start;
+            self.replace(&current, range, &[])?;
+            if self.snapshot()? != expected {
+                return Err(io::Error::other("The editor did not confirm Undo"));
+            }
+            Ok(true)
+        })();
+        if !matches!(result, Ok(true)) {
+            self.interrupted_insertion = Some(recovery);
+        }
+        result
     }
 
     fn set_range(&self, target: &Cf, range: Range<usize>) -> io::Result<()> {
@@ -489,11 +559,7 @@ impl Editor for AxEditor {
         {
             return Err(unsupported());
         }
-        let mut writable = 0;
-        status(unsafe {
-            AXUIElementIsAttributeSettable(target.get(), self.selection.get(), &mut writable)
-        })?;
-        if writable == 0 {
+        if !self.can_set(&target, &self.selection) && !self.can_set(&target, &self.range) {
             return Err(unsupported());
         }
         let document = units(self.read(&target, &self.value)?.get())?;
@@ -531,9 +597,18 @@ impl Editor for AxEditor {
         if self.snapshot()? != *expected {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let value = Cf::take(unsafe {
-            CFStringCreateWithCharacters(NULL, replacement.as_ptr(), replacement.len() as isize)
-        })?;
+        let writes_selection = self.can_set(&expected.target, &self.selection);
+        let events = if writes_selection {
+            None
+        } else {
+            Some(input::replacement_events(replacement)?)
+        };
+        let multi_event = events.as_ref().is_some_and(|events| events.len() > 1);
+        if multi_event && !range.is_empty() {
+            return Err(io::Error::other(
+                "This field cannot safely replace the selection with a long snippet. Clear the selection or insert the snippet at the cursor.",
+            ));
+        }
         let moved = range != expected.selection;
         if self.guard.is_some() {
             self.lease = Some(input::EditLease::acquire()?);
@@ -546,24 +621,77 @@ impl Editor for AxEditor {
             {
                 return Err(io::ErrorKind::Interrupted.into());
             }
+            let mut selected = expected.clone();
+            selected.selection = range.clone();
             if moved {
                 self.set_range(&expected.target, range.clone())?;
             }
-            let snapshot = self.snapshot()?;
-            if snapshot.target != expected.target
-                || snapshot.document != expected.document
-                || snapshot.selection != range
-                || !self.lease.as_ref().is_none_or(input::EditLease::quiet)
-            {
-                return Err(io::ErrorKind::Interrupted.into());
+            if let Some(events) = events {
+                self.wait_for_edit(&selected, expected)?;
+                let pid = self.pid()?;
+                let mut target_pid = 0;
+                status(unsafe { AXUIElementGetPid(expected.target.get(), &mut target_pid) })?;
+                if target_pid != pid {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let mut recovery = None;
+                let result = (|| {
+                    for event in events {
+                        if self.snapshot()? != selected
+                            || !input::paste_modifiers_released()
+                            || !self.lease.as_ref().is_none_or(input::EditLease::quiet)
+                        {
+                            return Err(io::ErrorKind::Interrupted.into());
+                        }
+                        let mut after = selected.clone();
+                        after
+                            .document
+                            .splice(selected.selection.clone(), event.text.iter().copied());
+                        let caret = selected.selection.start + event.text.len();
+                        after.selection = caret..caret;
+                        if multi_event {
+                            recovery = Some(InterruptedInsertion {
+                                start: range.start,
+                                confirmed: selected.clone(),
+                                sent: after.clone(),
+                            });
+                        }
+                        event.post(pid);
+                        self.wait_for_edit(&after, &selected)?;
+                        selected = after;
+                    }
+                    Ok(())
+                })();
+                if result.is_err()
+                    && let Some(recovery) = recovery
+                {
+                    self.interrupted_insertion = Some(recovery);
+                    return Err(io::Error::other(
+                        "Snippet insertion stopped. Return to the original field and use Typlo Undo to remove the inserted part.",
+                    ));
+                }
+                result
+            } else {
+                if self.snapshot()? != selected
+                    || !self.lease.as_ref().is_none_or(input::EditLease::quiet)
+                {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let value = Cf::take(unsafe {
+                    CFStringCreateWithCharacters(
+                        NULL,
+                        replacement.as_ptr(),
+                        replacement.len() as isize,
+                    )
+                })?;
+                status(unsafe {
+                    AXUIElementSetAttributeValue(
+                        expected.target.get(),
+                        self.selection.get(),
+                        value.get(),
+                    )
+                })
             }
-            status(unsafe {
-                AXUIElementSetAttributeValue(
-                    expected.target.get(),
-                    self.selection.get(),
-                    value.get(),
-                )
-            })
         })();
         if result.is_err()
             && moved
@@ -699,5 +827,42 @@ fn resolves_default_correction_languages_to_installed_mac_layouts() {
     assert_eq!(
         keyboard.installed_cycle(&[Language::En, Language::Ru, Language::Uk, russian]),
         [english, russian],
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn interrupted_insertion_offers_undo_for_either_verified_prefix_only() {
+    let state = |target, text: &str, caret| Snapshot {
+        target,
+        document: text.encode_utf16().collect(),
+        selection: caret..caret,
+    };
+    let recovery = InterruptedInsertion {
+        start: 5,
+        confirmed: state(1, "keep first tail", 10),
+        sent: state(1, "keep first second tail", 17),
+    };
+    for (current, end) in [(&recovery.confirmed, 10), (&recovery.sent, 17)] {
+        let range = recovery.inserted_range(current).unwrap();
+        assert_eq!(range, 5..end);
+        let mut restored = current.document.clone();
+        restored.drain(range);
+        assert_eq!(String::from_utf16(&restored).unwrap(), "keep  tail");
+    }
+    assert!(
+        recovery
+            .inserted_range(&state(2, "keep first tail", 10))
+            .is_none()
+    );
+    assert!(
+        recovery
+            .inserted_range(&state(1, "keep first tail!", 10))
+            .is_none()
+    );
+    assert!(
+        recovery
+            .inserted_range(&state(1, "keep first tail", 9))
+            .is_none()
     );
 }

@@ -109,3 +109,6 @@ fn restore_edit_origin(origin: usize) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(target_os = "macos", feature = "gui"))]
+pub mod mac_popups;
