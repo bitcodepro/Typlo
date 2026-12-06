@@ -253,6 +253,73 @@ enum Operation {
     To(Language),
 }
 
+impl Operation {
+    fn needs_original_field(self) -> bool {
+        matches!(
+            self,
+            Self::Command(
+                Action::Convert
+                    | Action::Undo
+                    | Action::Case
+                    | Action::Transliterate
+                    | Action::English
+                    | Action::Russian
+                    | Action::Ukrainian
+                    | Action::SnippetMenu
+            ) | Self::To(_)
+        )
+    }
+}
+
+struct PendingShortcut<T> {
+    operation: Operation,
+    revision: usize,
+    original: Option<Snapshot<T>>,
+}
+
+fn released_shortcut<T: Eq>(
+    pending: &mut Option<PendingShortcut<T>>,
+    revision: usize,
+    modifiers_released: bool,
+    read_focus: impl FnOnce() -> io::Result<Snapshot<T>>,
+) -> Option<(Operation, usize)> {
+    let shortcut = pending.as_ref()?;
+    if shortcut.revision != revision {
+        *pending = None;
+        return None;
+    }
+    if !modifiers_released {
+        return None;
+    }
+    let shortcut = pending.take()?;
+    if let Some(original) = shortcut.original
+        && !read_focus().is_ok_and(|current| current == original)
+    {
+        return None;
+    }
+    Some((shortcut.operation, shortcut.revision))
+}
+
+#[cfg(feature = "gui")]
+fn snippet_outcome(result: io::Result<bool>) -> io::Result<()> {
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(snippet_origin_changed()),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Err(io::Error::other(
+            crate::locale::text("rust.edit.changed", "Input or target changed"),
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(feature = "gui")]
+fn snippet_origin_changed() -> io::Error {
+    io::Error::other(crate::locale::text(
+        "rust.snippet.originChanged",
+        "Snippet was not inserted because the original field, text, or selection changed.",
+    ))
+}
+
 #[derive(Default)]
 struct Bindings {
     keys: HashMap<(u16, u64), Operation>,
@@ -822,6 +889,7 @@ fn process(
     let mut recent = RecentInput::default();
     let mut last_input = 0usize;
     let mut automatic = None;
+    let mut pending_shortcut = None;
     let groups = || {
         Keyboard::load().map(|keyboard| {
             keyboard
@@ -857,16 +925,21 @@ fn process(
             images = None;
         }
         #[cfg(feature = "gui")]
-        if let Some(result) = snippet_picker.as_ref().and_then(|(_, task)| task.poll()) {
+        if paste_modifiers_released()
+            && let Some(result) = snippet_picker.as_ref().and_then(|(_, task)| task.poll())
+        {
             let (snapshot, _) = snippet_picker.take().expect("snippet menu has an origin");
             editor.guard = Some((Arc::clone(&revision), revision.load(Ordering::Acquire)));
             if let Err(error) = result.and_then(|template| {
                 if let Some(template) = template {
-                    session.insert_snippet(&mut editor, snapshot, &template.with_lf())?;
+                    return snippet_outcome(session.insert_snippet(
+                        &mut editor,
+                        snapshot,
+                        &template.with_lf(),
+                    ));
                 }
                 Ok(())
-            }) && error.kind() != io::ErrorKind::Interrupted
-            {
+            }) {
                 crate::runtime_error!("Typlo snippet menu: {error}");
                 if let Ok(gui) = crate::jobs::gui() {
                     let _ = std::process::Command::new(gui)
@@ -895,7 +968,54 @@ fn process(
         } else {
             200
         };
-        match receiver.recv_timeout(Duration::from_millis(wait)) {
+        let waiting_for_shortcut = pending_shortcut.is_some();
+        let receive_wait = if waiting_for_shortcut { 8 } else { wait };
+        let message = receiver.recv_timeout(Duration::from_millis(receive_wait));
+        let queued_shortcut = matches!(&message, Ok(Message::Command(..)));
+        if let Ok(Message::Command(operation, expected)) = &message {
+            automatic = None;
+            pending_shortcut = None;
+            if revision.load(Ordering::Acquire) == *expected {
+                if !operation.needs_original_field() {
+                    pending_shortcut = Some(PendingShortcut {
+                        operation: *operation,
+                        revision: *expected,
+                        original: None,
+                    });
+                } else {
+                    editor.guard = Some((Arc::clone(&revision), *expected));
+                    let original = editor.snapshot();
+                    editor.guard = None;
+                    if let Ok(original) = original {
+                        pending_shortcut = Some(PendingShortcut {
+                            operation: *operation,
+                            revision: *expected,
+                            original: Some(original),
+                        });
+                    }
+                }
+            }
+        }
+        let shortcut_poll = queued_shortcut
+            || (waiting_for_shortcut && matches!(&message, Err(mpsc::RecvTimeoutError::Timeout)));
+        let message = if shortcut_poll {
+            let expected = revision.load(Ordering::Acquire);
+            editor.guard = Some((Arc::clone(&revision), expected));
+            let ready = released_shortcut(
+                &mut pending_shortcut,
+                expected,
+                paste_modifiers_released(),
+                || editor.snapshot(),
+            );
+            editor.guard = None;
+            match ready {
+                Some((operation, expected)) => Ok(Message::Command(operation, expected)),
+                None => Err(mpsc::RecvTimeoutError::Timeout),
+            }
+        } else {
+            message
+        };
+        match message {
             Ok(Message::DismissUnfocusedHistory) => {
                 if let Some([_, foreground]) = super::history_origin()
                     && let Ok(mut history) = history.lock()
@@ -933,17 +1053,7 @@ fn process(
                 }
             }
             Ok(Message::Command(command, expected)) => {
-                automatic = None;
-                let deadline = Instant::now() + Duration::from_millis(300);
-                while unsafe { CGEventSourceFlagsState(0) } & MODIFIER_FLAGS != 0
-                    && Instant::now() < deadline
-                    && revision.load(Ordering::Acquire) == expected
-                {
-                    std::thread::sleep(Duration::from_millis(6));
-                }
-                if unsafe { CGEventSourceFlagsState(0) } & MODIFIER_FLAGS != 0
-                    || revision.load(Ordering::Acquire) != expected
-                {
+                if revision.load(Ordering::Acquire) != expected {
                     continue;
                 }
                 if !matches!(
@@ -1091,7 +1201,11 @@ fn process(
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-            Err(mpsc::RecvTimeoutError::Timeout) if !settings.applications.is_empty() => {
+            Err(mpsc::RecvTimeoutError::Timeout)
+                if !queued_shortcut
+                    && !waiting_for_shortcut
+                    && !settings.applications.is_empty() =>
+            {
                 editor.guard = None;
                 if let Ok(process) = editor.process()
                     && process != foreground
@@ -1615,4 +1729,91 @@ fn input_releases_on_escape_timeout_or_a_full_buffer() {
         0,
         deadline
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn text_shortcut_waits_for_release_and_revalidates_the_complete_field() {
+    let snapshot = Snapshot {
+        target: 5,
+        document: vec![65],
+        selection: 0..1,
+    };
+    for action in [Action::Convert, Action::Undo] {
+        let operation = Operation::Command(action);
+        assert!(operation.needs_original_field());
+        let mut pending = Some(PendingShortcut {
+            operation,
+            revision: 17,
+            original: Some(snapshot.clone()),
+        });
+        for _ in 0..60 {
+            assert!(
+                released_shortcut(&mut pending, 17, false, || panic!("modifiers are held"))
+                    .is_none()
+            );
+        }
+        assert!(matches!(
+            released_shortcut(&mut pending, 17, true, || Ok(snapshot.clone())),
+            Some((Operation::Command(ready), 17)) if ready == action
+        ));
+        assert!(pending.is_none());
+    }
+    for changed in [
+        Snapshot {
+            target: 6,
+            ..snapshot.clone()
+        },
+        Snapshot {
+            document: vec![66],
+            ..snapshot.clone()
+        },
+        Snapshot {
+            selection: 1..1,
+            ..snapshot.clone()
+        },
+    ] {
+        let mut pending = Some(PendingShortcut {
+            operation: Operation::Command(Action::Undo),
+            revision: 17,
+            original: Some(snapshot.clone()),
+        });
+        assert!(released_shortcut(&mut pending, 17, true, || Ok(changed)).is_none());
+        assert!(pending.is_none());
+    }
+    let mut pending = Some(PendingShortcut {
+        operation: Operation::Command(Action::Convert),
+        revision: 17,
+        original: Some(snapshot),
+    });
+    assert!(
+        released_shortcut(&mut pending, 18, false, || panic!("the revision changed")).is_none()
+    );
+    assert!(pending.is_none());
+}
+
+#[cfg(all(test, feature = "gui"))]
+#[test]
+fn snippet_picker_maps_stale_selection_and_interruptions_to_a_visible_error() {
+    assert!(snippet_outcome(Ok(true)).is_ok());
+    let notice = snippet_origin_changed().to_string();
+    assert_eq!(snippet_outcome(Ok(false)).unwrap_err().to_string(), notice);
+    assert_eq!(
+        snippet_outcome(Err(io::ErrorKind::Interrupted.into()))
+            .unwrap_err()
+            .to_string(),
+        crate::locale::text("rust.edit.changed", "Input or target changed")
+    );
+    assert_eq!(
+        snippet_outcome(Err(io::ErrorKind::Unsupported.into()))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Unsupported
+    );
+    assert_eq!(
+        snippet_outcome(Err(io::Error::other("partial insertion")))
+            .unwrap_err()
+            .to_string(),
+        "partial insertion"
+    );
 }

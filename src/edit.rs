@@ -167,8 +167,15 @@ impl<T: Clone + Eq> Session<T> {
         template: &Template,
     ) -> io::Result<bool> {
         editor.begin_operation();
-        if editor.snapshot()? != expected {
-            return Ok(false);
+        match editor.snapshot() {
+            Ok(current) if current == expected => {}
+            Ok(_) => return Ok(false),
+            Err(error)
+                if cfg!(target_os = "macos") && error.kind() == io::ErrorKind::Unsupported =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
         }
         let range = expected.selection.clone();
         self.apply(
