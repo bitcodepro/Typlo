@@ -629,6 +629,7 @@ pub fn run(profile: &Path) -> io::Result<()> {
 }
 
 pub fn run_managed(profile: &Path, ready: Option<&Path>) -> io::Result<()> {
+    crate::runtime_log::initialize(profile, "resident");
     let instance = crate::unix_desktop::instance(profile)?;
     input::run(profile, ready, instance.signal.clone())
 }

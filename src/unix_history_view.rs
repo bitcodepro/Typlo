@@ -40,9 +40,7 @@ pub fn run(profile: PathBuf, origin: Option<[u32; 2]>) -> Result<(), Box<dyn std
         },
         Box::new(move |creation| {
             #[cfg(target_os = "macos")]
-            creation
-                .egui_ctx
-                .send_viewport_cmd(egui::ViewportCommand::Focus);
+            focus_history(&creation.egui_ctx);
             crate::appearance::configure(&creation.egui_ctx);
             crate::locale::theme(&creation.egui_ctx, appearance.ui_theme);
             crate::locale::fonts(&creation.egui_ctx, &appearance.ui_language);
@@ -52,6 +50,12 @@ pub fn run(profile: PathBuf, origin: Option<[u32; 2]>) -> Result<(), Box<dyn std
                 let mut stdin = io::stdin().lock();
                 let mut message = [0; 8];
                 while stdin.read_exact(&mut message).is_ok() {
+                    #[cfg(target_os = "macos")]
+                    if message == crate::unix_clipboard::DISMISS_HISTORY {
+                        gui.send_viewport_cmd(egui::ViewportCommand::Close);
+                        gui.request_repaint();
+                        break;
+                    }
                     let window = u32::from_le_bytes(message[..4].try_into().unwrap());
                     let pid = u32::from_le_bytes(message[4..].try_into().unwrap());
                     if signal
@@ -92,6 +96,14 @@ pub fn run(profile: PathBuf, origin: Option<[u32; 2]>) -> Result<(), Box<dyn std
         }),
     )?;
     Ok(())
+}
+
+fn focus_history(ctx: &egui::Context) {
+    #[cfg(target_os = "macos")]
+    if let Some(main) = objc2::MainThreadMarker::new() {
+        objc2_app_kit::NSApplication::sharedApplication(main).activate();
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
 }
 
 struct View {
@@ -273,6 +285,7 @@ impl View {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     Err(error) => {
+                        crate::runtime_error!("Clipboard history could not paste: {error}");
                         self.status = format!(
                             "Could not paste into the original app: {error}. The item is on the clipboard."
                         );
@@ -461,7 +474,7 @@ impl eframe::App for View {
                 self.focus_search = true;
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+                focus_history(ui.ctx());
                 self.refresh = true;
             } else {
                 match self
@@ -497,7 +510,7 @@ impl eframe::App for View {
         let ocr_pending = self.ocr.is_some();
         #[cfg(not(target_os = "linux"))]
         let ocr_pending = false;
-        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+        if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             if self.viewer.is_some() {
                 self.viewer = None;
                 self.focus_search = true;
@@ -636,6 +649,7 @@ impl eframe::App for View {
                     .max_height(list_height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.;
                         let row_padding = egui::vec2(8., 7.);
                         let badge_size = 20.;
                         let preview_indent = 28.;
