@@ -20,6 +20,8 @@ use std::{
 mod drawing;
 #[path = "mac_input.rs"]
 mod input;
+#[path = "mac_text_paste.rs"]
+mod text_paste;
 #[path = "mac_tray.rs"]
 mod tray;
 
@@ -557,7 +559,7 @@ impl Editor for AxEditor {
         let events = if writes_selection {
             None
         } else {
-            Some(input::replacement_events(replacement)?)
+            Some(input::Replacement::new(replacement)?)
         };
         let moved = range != expected.selection;
         if self.guard.is_some() {
@@ -576,7 +578,7 @@ impl Editor for AxEditor {
             if moved {
                 self.set_range(&expected.target, range.clone())?;
             }
-            if let Some(events) = events.as_ref() {
+            if let Some(replacement_input) = events {
                 // Chromium reports selection changes asynchronously. Wait for that
                 // exact range and confirm the insertion before replaying input.
                 self.wait_for_edit(&selected, expected)?;
@@ -589,14 +591,29 @@ impl Editor for AxEditor {
                 {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
-                input::post_replacement(pid, events);
+                if !input::paste_modifiers_released() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let (events, pasteboard) = replacement_input.stage()?;
+                if self.snapshot()? != selected
+                    || !input::paste_modifiers_released()
+                    || !self.lease.as_ref().is_none_or(input::EditLease::quiet)
+                {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                if let Some(board) = &pasteboard {
+                    board.verify()?;
+                }
+                input::post_replacement(pid, &events);
                 let mut after = selected.clone();
                 after
                     .document
                     .splice(range.clone(), replacement.iter().copied());
                 let caret = range.start + replacement.len();
                 after.selection = caret..caret;
-                self.wait_for_edit(&after, &selected)
+                let result = self.wait_for_edit(&after, &selected);
+                drop(pasteboard);
+                result
             } else {
                 if self.snapshot()? != selected
                     || !self.lease.as_ref().is_none_or(input::EditLease::quiet)

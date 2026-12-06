@@ -1,4 +1,4 @@
-use super::drawing::{self, Drawing};
+use super::drawing::{self, Drawing, PendingClick};
 use super::{AxEditor, Cf, Keyboard, NULL, Raw, unsupported};
 use crate::{
     config,
@@ -122,36 +122,61 @@ unsafe extern "C" {
     );
 }
 
-// Use a single short Unicode key event so an editor observes one text insertion.
-pub(super) fn replacement_events(text: &[u16]) -> io::Result<[Cf; 2]> {
-    const SPACE: u16 = 49;
-    const BACKSPACE: u16 = 51;
-    let replacement = String::from_utf16(text).map_err(io::Error::other)?;
-    if text.len() > 20 || replacement.chars().any(char::is_control) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "This field supports only short keyboard replacements",
-        ));
-    }
-    if !unsafe { CGPreflightPostEventAccess() } {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Allow Typlo to send keystrokes in macOS Accessibility settings",
-        ));
-    }
-    let key = if text.is_empty() { BACKSPACE } else { SPACE };
-    let down = Cf::take(unsafe { CGEventCreateKeyboardEvent(NULL, key, true) })?;
-    let up = Cf::take(unsafe { CGEventCreateKeyboardEvent(NULL, key, false) })?;
-    for event in [&down, &up] {
-        unsafe {
-            CGEventSetFlags(event.get(), 0);
-            CGEventSetIntegerValueField(event.get(), EVENT_TAG, REPLACEMENT_TAG);
-            if !text.is_empty() {
-                CGEventKeyboardSetUnicodeString(event.get(), text.len(), text.as_ptr());
+pub(super) struct Replacement {
+    events: [Cf; 2],
+    paste: Option<super::text_paste::Prepared>,
+}
+
+impl Replacement {
+    pub(super) fn new(text: &[u16]) -> io::Result<Self> {
+        const SPACE: u16 = 49;
+        const BACKSPACE: u16 = 51;
+        const V: u16 = 9;
+        const COMMAND: u64 = 1 << 20;
+        if !unsafe { CGPreflightPostEventAccess() } {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Allow Typlo to send keystrokes in macOS Accessibility settings",
+            ));
+        }
+        let replacement = String::from_utf16(text).map_err(io::Error::other)?;
+        // A paste keeps line breaks as text. Sending a Return key can submit a form.
+        let needs_paste = text.len() > 20 || replacement.chars().any(char::is_control);
+        let paste = needs_paste
+            .then(|| super::text_paste::Prepared::new(&replacement))
+            .transpose()?;
+        let key = if needs_paste {
+            V
+        } else if text.is_empty() {
+            BACKSPACE
+        } else {
+            SPACE
+        };
+        let down = Cf::take(unsafe { CGEventCreateKeyboardEvent(NULL, key, true) })?;
+        let up = Cf::take(unsafe { CGEventCreateKeyboardEvent(NULL, key, false) })?;
+        for event in [&down, &up] {
+            unsafe {
+                CGEventSetFlags(event.get(), if needs_paste { COMMAND } else { 0 });
+                CGEventSetIntegerValueField(event.get(), EVENT_TAG, REPLACEMENT_TAG);
+                if !needs_paste && !text.is_empty() {
+                    CGEventKeyboardSetUnicodeString(event.get(), text.len(), text.as_ptr());
+                }
             }
         }
+        Ok(Self {
+            events: [down, up],
+            paste,
+        })
     }
-    Ok([down, up])
+
+    pub(super) fn stage(self) -> io::Result<([Cf; 2], Option<super::text_paste::Staged>)> {
+        Ok((
+            self.events,
+            self.paste
+                .map(super::text_paste::Prepared::stage)
+                .transpose()?,
+        ))
+    }
 }
 
 pub(super) fn post_replacement(pid: i32, events: &[Cf; 2]) {
@@ -160,7 +185,6 @@ pub(super) fn post_replacement(pid: i32, events: &[Cf; 2]) {
     }
 }
 
-#[cfg(feature = "gui")]
 pub(super) fn paste_modifiers_released() -> bool {
     (unsafe { CGEventSourceFlagsState(0) }) & MODIFIER_FLAGS == 0
 }
@@ -294,6 +318,7 @@ struct Tap {
     port: Raw,
     mouse_port: Raw,
     drawing: Drawing,
+    pending_mouse: Option<PendingClick>,
     buffered: Vec<Cf>,
 }
 
@@ -335,12 +360,15 @@ fn replay(state: &mut Tap, proxy: Raw) {
     let _ = EDITING.compare_exchange(3, 0, Ordering::AcqRel, Ordering::Acquire);
 }
 
-unsafe extern "C" fn observe_mouse(_: Raw, kind: u32, event: Raw, context: *mut c_void) -> Raw {
-    // Only the drawing gesture intercepts mouse events. Rendering runs on the AppKit timer.
+unsafe extern "C" fn observe_mouse(proxy: Raw, kind: u32, event: Raw, context: *mut c_void) -> Raw {
+    // Leave ordinary clicks intact unless the drawing button is dragged. Rendering runs on the AppKit timer.
     let state = unsafe { &mut *context.cast::<Tap>() };
     if kind >= u32::MAX - 1 {
         state.drawing.released();
         unsafe { CGEventTapEnable(state.mouse_port, true) };
+        if let Some(pending) = state.pending_mouse.take() {
+            unsafe { CGEventTapPostEvent(proxy, pending.event.get()) };
+        }
         return event;
     }
     let shortcut = state.bindings.try_read().map_or(
@@ -362,17 +390,38 @@ unsafe extern "C" fn observe_mouse(_: Raw, kind: u32, event: Raw, context: *mut 
     .fold(0, |modifiers, (flag, bit)| {
         modifiers | if flags & flag != 0 { bit } else { 0 }
     });
+    let point = unsafe { CGEventGetLocation(event) };
+    let button_down = matches!(kind, 1 | 3 | 25);
+    if let Some(pending) = &state.pending_mouse {
+        if pending.dragged(kind, point) {
+            state
+                .drawing
+                .start(state.pending_mouse.take().expect("pending drawing click"));
+        } else if pending.undecided_drag(kind) {
+            return NULL;
+        } else if pending.released(kind) || button_down {
+            let pending = state.pending_mouse.take().expect("pending drawing click");
+            unsafe { CGEventTapPostEvent(proxy, pending.event.get()) };
+        }
+    }
     let drawing = state.drawing.pointer(
         kind,
-        unsafe { CGEventGetIntegerValueField(event, 3) },
         modifiers,
-        unsafe { CGEventGetLocation(event) },
+        point,
         unsafe { CGEventGetIntegerValueField(event, 11) },
         shortcut,
     );
-    if !matches!(kind, 1 | 3 | 25) {
+    if !button_down {
         return if drawing { NULL } else { event };
     }
+    state.pending_mouse = PendingClick::start(
+        kind,
+        unsafe { CGEventGetIntegerValueField(event, 3) },
+        modifiers,
+        point,
+        shortcut,
+        || Cf::take(unsafe { CGEventCreateCopy(event) }).ok(),
+    );
     state.other_key |= unsafe { CGEventGetFlags(event) } & MODIFIER_FLAGS != 0;
     let revision = state
         .revision
@@ -381,7 +430,11 @@ unsafe extern "C" fn observe_mouse(_: Raw, kind: u32, event: Raw, context: *mut 
     let _ = state
         .sender
         .try_send(Message::Key(Input::Reset, 0, revision));
-    if drawing { NULL } else { event }
+    if drawing || state.pending_mouse.is_some() {
+        NULL
+    } else {
+        event
+    }
 }
 
 unsafe extern "C" fn callback(proxy: Raw, kind: u32, event: Raw, context: *mut c_void) -> Raw {
@@ -544,6 +597,7 @@ pub(super) fn run(
         port: NULL,
         mouse_port: NULL,
         drawing: Drawing::new(main),
+        pending_mouse: None,
         buffered: Vec::new(),
     };
     let events = [KEY_DOWN, KEY_UP, FLAGS]

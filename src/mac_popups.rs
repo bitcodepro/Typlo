@@ -114,6 +114,10 @@ fn close_on_escape(ui: &egui::Ui) {
 }
 
 impl eframe::App for Gallery {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        crate::appearance::clear_color(visuals)
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         close_on_escape(ui);
         crate::appearance::page(ui, |ui| {
@@ -189,6 +193,10 @@ impl Snippets {
 }
 
 impl eframe::App for Snippets {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        crate::appearance::clear_color(visuals)
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         close_on_escape(ui);
         crate::appearance::page(ui, |ui| {
@@ -205,7 +213,10 @@ impl eframe::App for Snippets {
                 }
                 self.parameters = Some((index, values));
             } else {
-                let search = ui.text_edit_singleline(&mut self.query);
+                let search = ui.add(
+                    egui::TextEdit::singleline(&mut self.query)
+                        .hint_text(tr("rust.snippets.search", "Search snippets")),
+                );
                 if std::mem::take(&mut self.focus) {
                     search.request_focus();
                 }

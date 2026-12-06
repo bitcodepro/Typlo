@@ -53,18 +53,11 @@ impl Canvas {
     fn event(
         &mut self,
         kind: u32,
-        button_number: i64,
         modifiers: u32,
         point: NSPoint,
         wheel: i64,
         shortcut: DrawingShortcut,
     ) -> bool {
-        let button = match button_number {
-            0 => Some(DrawingButton::Left),
-            1 => Some(DrawingButton::Right),
-            2 => Some(DrawingButton::Middle),
-            _ => None,
-        };
         if kind == SCROLL
             && wheel != 0
             && (self.pressed.is_some()
@@ -87,21 +80,19 @@ impl Canvas {
                 return true;
             }
         }
-        if let Some(index) = DOWN.iter().position(|&event| event == kind)
-            && button.is_some_and(|button| shortcut.matches(button, modifiers))
-        {
-            if self.strokes.len() == 32 {
-                self.strokes.pop_front();
-            }
-            self.strokes.push_back(Stroke {
-                width: self.width,
-                points: vec![point],
-            });
-            self.pressed = Some(index);
-            self.changed = true;
-            return true;
-        }
         false
+    }
+
+    fn start(&mut self, index: usize, point: NSPoint) {
+        if self.strokes.len() == 32 {
+            self.strokes.pop_front();
+        }
+        self.strokes.push_back(Stroke {
+            width: self.width,
+            points: vec![point],
+        });
+        self.pressed = Some(index);
+        self.changed = true;
     }
 }
 
@@ -225,6 +216,57 @@ define_class!(
     }
 );
 
+pub(super) struct PendingClick {
+    pub(super) event: super::Cf,
+    index: usize,
+    origin: NSPoint,
+}
+
+impl PendingClick {
+    pub(super) fn start(
+        kind: u32,
+        button: i64,
+        modifiers: u32,
+        origin: NSPoint,
+        shortcut: DrawingShortcut,
+        copy: impl FnOnce() -> Option<super::Cf>,
+    ) -> Option<Self> {
+        let index = DOWN.iter().position(|&down| down == kind)?;
+        let button = match button {
+            0 => DrawingButton::Left,
+            1 => DrawingButton::Right,
+            2 => DrawingButton::Middle,
+            _ => return None,
+        };
+        shortcut
+            .matches(button, modifiers)
+            .then(|| {
+                copy().map(|event| Self {
+                    event,
+                    index,
+                    origin,
+                })
+            })
+            .flatten()
+    }
+
+    pub(super) fn released(&self, kind: u32) -> bool {
+        kind == UP[self.index]
+    }
+
+    pub(super) fn dragged(&self, kind: u32, point: NSPoint) -> bool {
+        kind == DRAG[self.index] && drag_threshold(self.origin, point)
+    }
+
+    pub(super) fn undecided_drag(&self, kind: u32) -> bool {
+        kind == DRAG[self.index]
+    }
+}
+
+fn drag_threshold(origin: NSPoint, point: NSPoint) -> bool {
+    (point.x - origin.x).hypot(point.y - origin.y) >= 3.
+}
+
 pub(super) struct Drawing {
     canvas: Rc<RefCell<Canvas>>,
     timer: Retained<NSTimer>,
@@ -255,10 +297,15 @@ impl Drawing {
         Self { canvas, timer }
     }
 
+    pub(super) fn start(&self, pending: PendingClick) {
+        self.canvas
+            .borrow_mut()
+            .start(pending.index, pending.origin);
+    }
+
     pub(super) fn pointer(
         &self,
         kind: u32,
-        button: i64,
         modifiers: u32,
         point: NSPoint,
         wheel: i64,
@@ -266,7 +313,7 @@ impl Drawing {
     ) -> bool {
         self.canvas
             .borrow_mut()
-            .event(kind, button, modifiers, point, wheel, shortcut)
+            .event(kind, modifiers, point, wheel, shortcut)
     }
 
     pub(super) fn clear(&self) {
@@ -292,13 +339,26 @@ fn draws_only_with_the_configured_gesture_and_wheel_applies_to_future_strokes() 
     let mut canvas = Canvas::default();
     let point = NSPoint::new(100., 200.);
     let shortcut = DrawingShortcut::default();
-    assert!(!canvas.event(1, 0, 0, point, 0, shortcut));
-    assert!(canvas.event(1, 0, 2, point, 0, shortcut));
-    assert!(canvas.event(6, 0, 2, NSPoint::new(120., 200.), 0, shortcut));
-    assert!(canvas.event(22, 0, 2, point, 1, shortcut));
-    assert!(canvas.event(2, 0, 0, point, 0, shortcut));
-    assert!(!canvas.event(22, 0, 0, point, 1, shortcut));
-    assert!(canvas.event(1, 0, 2, point, 0, shortcut));
+    let candidate = || {
+        PendingClick::start(1, 0, 2, point, shortcut, || {
+            super::Cf::string("test click").ok()
+        })
+        .unwrap()
+    };
+
+    let click = candidate();
+    assert!(click.released(2));
+    assert!(!click.dragged(6, NSPoint::new(102., 200.)));
+    assert!(canvas.strokes.is_empty());
+
+    let drag = candidate();
+    assert!(drag.dragged(6, NSPoint::new(120., 200.)));
+    canvas.start(drag.index, drag.origin);
+    assert!(canvas.event(6, 2, NSPoint::new(120., 200.), 0, shortcut));
+    assert!(canvas.event(22, 2, point, 1, shortcut));
+    assert!(canvas.event(2, 0, point, 0, shortcut));
+    assert!(!canvas.event(22, 0, point, 1, shortcut));
+    canvas.start(0, point);
     assert_eq!(canvas.strokes[0].width, 6.);
     assert_eq!(canvas.strokes[1].width, 7.);
 }
