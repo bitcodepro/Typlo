@@ -126,6 +126,27 @@ impl Dictionary {
         })
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn write_migrated_settings(
+        &self,
+        previous: Option<&[u8]>,
+        migrated: &[u8],
+    ) -> io::Result<bool> {
+        self.access(true, |db| {
+            let updated = match previous {
+                Some(previous) => db.execute(
+                    "UPDATE rust_settings SET data=?1 WHERE id=1 AND data=?2",
+                    params![migrated, previous],
+                )?,
+                None => db.execute(
+                    "INSERT OR IGNORE INTO rust_settings VALUES(1,?1)",
+                    [migrated],
+                )?,
+            };
+            Ok(updated == 1)
+        })
+    }
+
     pub(crate) fn backup_snapshot(&self) -> io::Result<(Option<Vec<u8>>, Snapshot)> {
         self.access(false, |db| {
             let tx = db.transaction()?;

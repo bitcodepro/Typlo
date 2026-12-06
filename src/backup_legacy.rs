@@ -93,6 +93,10 @@ const SETTINGS_FIELDS: &[(&str, &str)] = &[
     ("autoCorrectEnabled", "auto_correct"),
     ("snippets", "snippets"),
     ("screenshotEditorAfterCopy", "capture_editor_after_copy"),
+    (
+        "macScreenshotShortcutMigrated",
+        "mac_screenshot_shortcut_migrated",
+    ),
     ("excludedApps", "history_excluded_apps"),
     ("historyEnabled", "history_enabled"),
     ("historyMoveUsedToTop", "history_move_to_top"),
@@ -243,7 +247,9 @@ pub(super) fn settings_document(
         }))).collect::<io::Result<Vec<_>>>()?,
     });
     for &(old, new) in SETTINGS_FIELDS {
-        document[old] = serialized[new].clone();
+        if let Some(value) = serialized.get(new) {
+            document[old] = value.clone();
+        }
     }
     for &(old, new) in HOTKEY_FIELDS {
         document[old] = serialized["hotkeys"][new].clone();
