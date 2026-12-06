@@ -190,14 +190,6 @@ fn guarded_mac_write_preserves_plain_text_file_lists_and_images() {
 }
 
 pub fn run(profile: PathBuf, origin: Option<[u32; 2]>) -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(target_os = "macos")]
-    let paste_target = {
-        let mut target = crate::macos::HistoryPaste::new()?;
-        if let Some([_, pid]) = origin {
-            target.capture(pid);
-        }
-        target
-    };
     let store = History::open(&profile)?;
     let appearance = crate::locale::load(&profile);
     let move_up = appearance.history_move_to_top;
@@ -244,12 +236,46 @@ pub fn run(profile: PathBuf, origin: Option<[u32; 2]>) -> Result<(), Box<dyn std
                     }
                     let window = u32::from_le_bytes(message[..4].try_into().unwrap());
                     let pid = u32::from_le_bytes(message[4..].try_into().unwrap());
+                    #[cfg(target_os = "macos")]
+                    if window == crate::unix_clipboard::HISTORY_PASTE_REPLY {
+                        let length = pid as usize;
+                        if length > 2048 {
+                            break;
+                        }
+                        let mut text = vec![0; length];
+                        if stdin.read_exact(&mut text).is_err() {
+                            break;
+                        }
+                        let outcome = if text.is_empty() {
+                            Ok(())
+                        } else {
+                            Err(io::Error::other(
+                                String::from_utf8_lossy(&text).into_owned(),
+                            ))
+                        };
+                        if signal.send(HistoryMessage::PasteResult(outcome)).is_err() {
+                            break;
+                        }
+                        gui.request_repaint();
+                        continue;
+                    }
                     if signal
-                        .send((window != 0 && pid != 0).then_some([window, pid]))
+                        .send(HistoryMessage::Open(
+                            (window != 0 && pid != 0).then_some([window, pid]),
+                        ))
                         .is_err()
                     {
                         break;
                     }
+                    gui.request_repaint();
+                }
+                #[cfg(target_os = "macos")]
+                if signal
+                    .send(HistoryMessage::PasteResult(Err(io::Error::from(
+                        io::ErrorKind::BrokenPipe,
+                    ))))
+                    .is_ok()
+                {
                     gui.request_repaint();
                 }
             });
@@ -262,8 +288,6 @@ pub fn run(profile: PathBuf, origin: Option<[u32; 2]>) -> Result<(), Box<dyn std
                 origin,
                 #[cfg(target_os = "macos")]
                 paste_result: None,
-                #[cfg(target_os = "macos")]
-                paste_target,
                 move_up,
                 entries: Vec::new(),
                 viewer: None,
@@ -295,17 +319,21 @@ fn focus_history(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
 }
 
+enum HistoryMessage {
+    Open(Option<[u32; 2]>),
+    #[cfg(target_os = "macos")]
+    PasteResult(io::Result<()>),
+}
+
 struct View {
     profile: PathBuf,
     store: History,
     #[cfg(target_os = "linux")]
     clipboard: arboard::Clipboard,
-    commands: mpsc::Receiver<Option<[u32; 2]>>,
+    commands: mpsc::Receiver<HistoryMessage>,
     origin: Option<[u32; 2]>,
     #[cfg(target_os = "macos")]
-    paste_result: Option<(i64, mpsc::Receiver<io::Result<()>>)>,
-    #[cfg(target_os = "macos")]
-    paste_target: crate::macos::HistoryPaste,
+    paste_result: Option<i64>,
     move_up: bool,
     entries: Vec<Entry>,
     viewer: Option<Viewer>,
@@ -428,9 +456,16 @@ impl View {
         #[cfg(target_os = "linux")]
         self.write_clipboard(id, plain)?;
         #[cfg(target_os = "macos")]
-        if let Some([_, pid]) = self.origin.filter(|[_, pid]| *pid != std::process::id()) {
-            let receive = self.paste_target.paste(pid, version, ui.ctx())?;
-            self.paste_result = Some((id, receive));
+        if let Some([generation, pid]) = self.origin.filter(|[_, pid]| *pid != std::process::id()) {
+            use std::io::Write;
+            crate::restore_edit_origin(pid as usize)?;
+            let mut request = [0; 12];
+            request[..4].copy_from_slice(&generation.to_le_bytes());
+            request[4..].copy_from_slice(&(version as i64).to_le_bytes());
+            let mut request_pipe = std::io::stdout().lock();
+            request_pipe.write_all(&request)?;
+            request_pipe.flush()?;
+            self.paste_result = Some(id);
             return Ok(true);
         }
         #[cfg(target_os = "linux")]
@@ -463,33 +498,26 @@ impl View {
         self.search = Some(receive);
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
-        #[cfg(target_os = "macos")]
-        if let Some((id, receive)) = &self.paste_result {
-            let result = match receive.try_recv() {
-                Ok(result) => Some(result),
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    Some(Err(io::Error::other("Paste worker stopped")))
-                }
-                Err(mpsc::TryRecvError::Empty) => None,
-            };
-            if let Some(result) = result {
-                let id = *id;
-                self.paste_result = None;
-                match result {
-                    Ok(()) => {
-                        self.origin = None;
-                        let _ = self.store.touch(id, self.move_up);
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    Err(error) => {
-                        crate::runtime_error!("Clipboard history could not paste: {error}");
-                        self.status = format!("Could not paste into the original app: {error}.");
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    }
-                }
+    #[cfg(target_os = "macos")]
+    fn finish_paste(&mut self, result: io::Result<()>, ctx: &egui::Context) {
+        let Some(id) = self.paste_result.take() else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                self.origin = None;
+                let _ = self.store.touch(id, self.move_up);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(error) => {
+                crate::runtime_error!("Clipboard history could not paste: {error}");
+                self.status = format!("Could not paste into the original app: {error}.");
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
         if let Some(search) = &self.search
             && let Ok(result) = search.try_recv()
         {
@@ -664,41 +692,44 @@ impl eframe::App for View {
         [0.; 4]
     }
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if let Ok(command) = self.commands.try_recv() {
-            if let Some([window, pid]) = command.filter(|[_, pid]| *pid != std::process::id()) {
-                #[cfg(target_os = "macos")]
-                self.paste_target.capture(pid);
-                self.origin = Some([window, pid]);
-                self.focus_search = true;
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                focus_history(ui.ctx());
-                self.refresh = true;
-            } else {
-                match self
-                    .store
-                    .previous()
-                    .and_then(|id| id.map(|id| self.paste(id, false, ui)).transpose())
-                {
-                    Ok(Some(true)) => self.status.clear(),
-                    Ok(Some(false)) => {
-                        self.status = tr(
-                            "rust.history.previousCopied",
-                            "Предыдущая запись скопирована",
-                        )
-                        .into()
+        match self.commands.try_recv() {
+            #[cfg(target_os = "macos")]
+            Ok(HistoryMessage::PasteResult(outcome)) => self.finish_paste(outcome, ui.ctx()),
+            Ok(HistoryMessage::Open(command)) => {
+                if let Some([window, pid]) = command.filter(|[_, pid]| *pid != std::process::id()) {
+                    self.origin = Some([window, pid]);
+                    self.focus_search = true;
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    focus_history(ui.ctx());
+                    self.refresh = true;
+                } else {
+                    match self
+                        .store
+                        .previous()
+                        .and_then(|id| id.map(|id| self.paste(id, false, ui)).transpose())
+                    {
+                        Ok(Some(true)) => self.status.clear(),
+                        Ok(Some(false)) => {
+                            self.status = tr(
+                                "rust.history.previousCopied",
+                                "Предыдущая запись скопирована",
+                            )
+                            .into()
+                        }
+                        Ok(None) => {
+                            self.status = tr(
+                                "rust.history.previousMissing",
+                                "Предыдущая запись отсутствует",
+                            )
+                            .into()
+                        }
+                        Err(error) => self.status = error.to_string(),
                     }
-                    Ok(None) => {
-                        self.status = tr(
-                            "rust.history.previousMissing",
-                            "Предыдущая запись отсутствует",
-                        )
-                        .into()
-                    }
-                    Err(error) => self.status = error.to_string(),
+                    self.refresh = true;
                 }
-                self.refresh = true;
             }
+            Err(_) => {}
         }
         if self.refresh {
             self.refresh(ui.ctx());

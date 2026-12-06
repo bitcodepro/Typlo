@@ -14,7 +14,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, OnceLock, RwLock,
         atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
     },
@@ -260,6 +260,12 @@ struct Tap {
 
 enum Message {
     DismissUnfocusedHistory,
+    OpenHistory(Option<[u32; 2]>),
+    PasteHistory {
+        child: u32,
+        generation: u32,
+        version: isize,
+    },
     Command(Operation, usize),
     Key(Input, i32, usize),
 }
@@ -452,8 +458,11 @@ pub(super) fn run(
     let bindings = Arc::new(RwLock::new(Bindings::new(&settings)?));
     let revision = Arc::new(AtomicUsize::new(0));
     let (sender, receiver) = mpsc::sync_channel(64);
-    let history = Arc::new(Mutex::new(super::tray::History::default()));
-    let tray = super::tray::Tray::new(profile, Arc::clone(&history))?;
+    let tray_sender = sender.clone();
+    let tray = super::tray::Tray::new(profile, move || {
+        let _ = tray_sender.try_send(Message::OpenHistory(super::history_origin()));
+    })?;
+    let history_sender = sender.clone();
     let mut context = Tap {
         bindings: Arc::clone(&bindings),
         revision: Arc::clone(&revision),
@@ -511,7 +520,7 @@ pub(super) fn run(
                 bindings,
                 revision,
                 receiver,
-                history,
+                history_sender,
                 shutdown,
                 &mut started,
             );
@@ -631,7 +640,7 @@ fn process(
     bindings: Arc<RwLock<Bindings>>,
     revision: Arc<AtomicUsize>,
     receiver: mpsc::Receiver<Message>,
-    history: super::tray::HistoryWindow,
+    history_sender: SyncSender<Message>,
     shutdown: crate::unix_desktop::Shutdown,
     started: &mut Option<mpsc::Sender<()>>,
 ) -> io::Result<()> {
@@ -639,6 +648,14 @@ fn process(
     let mut stored = dictionary.read_settings()?;
     let mut last_check = Instant::now();
     let mut editor = AxEditor::new()?;
+    let mut history = super::history::History::default();
+    let request_paste = move |child, generation, version| {
+        let _ = history_sender.send(Message::PasteHistory {
+            child,
+            generation,
+            version,
+        });
+    };
     let mut keyboard = Keyboard::load()?;
     let mut inhibit = crate::unix_desktop::Inhibit::default();
     if let Err(error) = inhibit.apply(settings.keep_screen_on) {
@@ -691,10 +708,24 @@ fn process(
         match receiver.recv_timeout(Duration::from_millis(wait)) {
             Ok(Message::DismissUnfocusedHistory) => {
                 if let Some([_, foreground]) = super::history_origin()
-                    && let Ok(mut history) = history.lock()
                     && let Err(error) = history.dismiss_if_unfocused(foreground)
                 {
                     crate::runtime_error!("Typlo clipboard dismissal: {error}");
+                }
+            }
+            Ok(Message::OpenHistory(origin)) => {
+                let opening = history.capture(&editor, origin);
+                if let Err(error) = history.show(&profile, opening, request_paste.clone()) {
+                    crate::runtime_error!("Typlo clipboard: {error}");
+                }
+            }
+            Ok(Message::PasteHistory {
+                child,
+                generation,
+                version,
+            }) => {
+                if let Err(error) = history.paste(&editor, child, generation, version) {
+                    crate::runtime_error!("Typlo clipboard reply: {error}");
                 }
             }
             Ok(Message::Key(input, pid, sequence)) => {
@@ -727,6 +758,8 @@ fn process(
             }
             Ok(Message::Command(command, expected)) => {
                 automatic = None;
+                let history_opening = matches!(command, Operation::Command(Action::History))
+                    .then(|| history.capture(&editor, super::history_origin()));
                 let deadline = Instant::now() + Duration::from_millis(300);
                 while unsafe { CGEventSourceFlagsState(0) } & MODIFIER_FLAGS != 0
                     && Instant::now() < deadline
@@ -760,11 +793,8 @@ fn process(
                     }
                     continue;
                 }
-                if matches!(command, Operation::Command(Action::History)) {
-                    let origin = super::history_origin();
-                    if let Ok(mut history) = history.lock()
-                        && let Err(error) = history.show(&profile, origin)
-                    {
+                if let Some(opening) = history_opening {
+                    if let Err(error) = history.show(&profile, opening, request_paste.clone()) {
                         crate::runtime_error!("Typlo clipboard: {error}");
                     }
                     continue;

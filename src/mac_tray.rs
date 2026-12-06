@@ -15,46 +15,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::{Child, Command},
-    sync::{Arc, Mutex},
 };
-
-pub(super) type HistoryWindow = Arc<Mutex<History>>;
-
-#[derive(Default)]
-pub(super) struct History {
-    child: Option<Child>,
-    origin: Option<u32>,
-}
-
-impl History {
-    pub fn show(&mut self, profile: &Path, origin: Option<[u32; 2]>) -> io::Result<()> {
-        let previous_child = self.child.as_ref().map(Child::id);
-        crate::unix_clipboard::history_action_with_origin(profile, &mut self.child, origin)?;
-        let origin = origin.map(|[_, pid]| pid);
-        if origin != previous_child || previous_child.is_none() {
-            self.origin = origin;
-        }
-        Ok(())
-    }
-
-    pub fn dismiss_if_unfocused(&mut self, foreground: u32) -> io::Result<()> {
-        use std::io::Write;
-        if self.origin != Some(foreground) {
-            return Ok(());
-        }
-        if let Some(child) = self.child.as_mut()
-            && child.id() != foreground
-            && child.try_wait()?.is_none()
-            && let Some(input) = child.stdin.as_mut()
-        {
-            match input.write_all(&crate::unix_clipboard::DISMISS_HISTORY) {
-                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
-                result => result?,
-            }
-        }
-        Ok(())
-    }
-}
 
 pub(super) fn request_stop() {
     if let Some(main) = MainThreadMarker::new() {
@@ -81,7 +42,7 @@ pub(super) fn request_stop() {
 struct MenuState {
     profile: PathBuf,
     settings: RefCell<Option<Child>>,
-    history: HistoryWindow,
+    open_history: Box<dyn Fn()>,
 }
 
 define_class!(
@@ -106,13 +67,7 @@ define_class!(
 
         #[unsafe(method(openTyploHistory:))]
         fn open_history(&self, _: Option<&AnyObject>) {
-            let state = self.ivars();
-            let origin = crate::macos::history_origin();
-            if let Ok(mut history) = state.history.lock()
-                && let Err(error) = history.show(&state.profile, origin)
-            {
-                crate::runtime_error!("Typlo clipboard: {error}");
-            }
+            (self.ivars().open_history)();
         }
 
         #[unsafe(method(runTyploMenuAction:))]
@@ -134,7 +89,7 @@ pub(super) struct Tray {
 }
 
 impl Tray {
-    pub fn new(profile: &Path, history: HistoryWindow) -> io::Result<Self> {
+    pub fn new(profile: &Path, open_history: impl Fn() + 'static) -> io::Result<Self> {
         let main = MainThreadMarker::new()
             .ok_or_else(|| io::Error::other("The macOS tray must run on the main thread"))?;
         let app = NSApplication::sharedApplication(main);
@@ -157,7 +112,7 @@ impl Tray {
         let state = MenuState {
             profile: profile.to_owned(),
             settings: RefCell::default(),
-            history,
+            open_history: Box::new(open_history),
         };
         let actions: Retained<MenuActions> =
             unsafe { msg_send![super(MenuActions::alloc(main).set_ivars(state)), init] };
@@ -206,37 +161,4 @@ impl Drop for Tray {
     fn drop(&mut self) {
         self.bar.removeStatusItem(&self.item);
     }
-}
-
-#[cfg(test)]
-#[test]
-fn only_the_original_foreground_app_dismisses_an_unfocused_history() {
-    use std::io::Read;
-    use std::process::Stdio;
-
-    let child = Command::new("/bin/cat")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let child_pid = child.id();
-    let origin = child_pid.saturating_add(1);
-    let mut history = History {
-        child: Some(child),
-        origin: Some(origin),
-    };
-    history.dismiss_if_unfocused(child_pid).unwrap();
-    history.dismiss_if_unfocused(origin).unwrap();
-
-    let mut child = history.child.take().unwrap();
-    drop(child.stdin.take());
-    let mut commands = Vec::new();
-    child
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_end(&mut commands)
-        .unwrap();
-    assert!(child.wait().unwrap().success());
-    assert_eq!(commands, crate::unix_clipboard::DISMISS_HISTORY);
 }

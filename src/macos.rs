@@ -16,6 +16,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "mac_history.rs"]
+mod history;
 #[path = "mac_input.rs"]
 mod input;
 #[path = "mac_tray.rs"]
@@ -645,147 +647,6 @@ pub(crate) fn history_origin() -> Option<[u32; 2]> {
     let app = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()?;
     let pid = u32::try_from(app.processIdentifier()).ok()?;
     (pid != 0 && pid != std::process::id()).then_some([pid, pid])
-}
-
-#[cfg(feature = "gui")]
-#[derive(Debug, PartialEq, Eq)]
-struct HistoryTarget {
-    pid: i32,
-    window: Cf,
-    field: Cf,
-}
-
-#[cfg(feature = "gui")]
-fn history_target(editor: &AxEditor, pid: i32) -> io::Result<HistoryTarget> {
-    fn element_pid(element: &Cf) -> io::Result<i32> {
-        let mut pid = 0;
-        status(unsafe { AXUIElementGetPid(element.get(), &mut pid) })?;
-        Ok(pid)
-    }
-    let application = editor.read(&editor.system, &editor.application)?;
-    if element_pid(&application)? != pid {
-        return Err(crate::edit::paste_origin_changed());
-    }
-    let window_attribute = Cf::string("AXFocusedWindow")?;
-    let window = editor.read(&application, &window_attribute)?;
-    let field = editor.read(&editor.system, &editor.focus_attribute)?;
-    if element_pid(&window)? != pid
-        || element_pid(&field)? != pid
-        || window != editor.read(&application, &window_attribute)?
-    {
-        return Err(crate::edit::paste_origin_changed());
-    }
-    Ok(HistoryTarget { pid, window, field })
-}
-
-#[cfg(feature = "gui")]
-fn paste_history(editor: &AxEditor, original: &HistoryTarget, version: isize) -> io::Result<()> {
-    let deadline = Instant::now() + Duration::from_millis(1200);
-    let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
-    loop {
-        if workspace
-            .frontmostApplication()
-            .is_some_and(|app| app.processIdentifier() == original.pid)
-            && input::paste_modifiers_released()
-        {
-            let current = history_target(editor, original.pid)
-                .map_err(|_| crate::edit::paste_origin_changed())?;
-            crate::edit::verify_paste_target(original, &current)?;
-            return input::paste_to(original.pid, version);
-        }
-        if Instant::now() >= deadline {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        std::thread::sleep(Duration::from_millis(8));
-    }
-}
-
-#[cfg(feature = "gui")]
-pub(crate) struct HistoryPaste {
-    requests: std::sync::mpsc::Sender<HistoryPasteRequest>,
-    captured: bool,
-}
-
-#[cfg(feature = "gui")]
-enum HistoryPasteRequest {
-    Capture(u32, std::sync::mpsc::SyncSender<bool>),
-    Paste(
-        isize,
-        std::sync::mpsc::Sender<io::Result<()>>,
-        eframe::egui::Context,
-    ),
-}
-
-#[cfg(feature = "gui")]
-impl HistoryPaste {
-    pub(crate) fn new() -> io::Result<Self> {
-        let (requests, commands) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("typlo-history-paste".into())
-            .spawn(move || {
-                // Keep AX references on the thread that created them.
-                let mut target = None;
-                for command in commands {
-                    match command {
-                        HistoryPasteRequest::Capture(pid, ready) => {
-                            target = i32::try_from(pid).ok().and_then(|pid| {
-                                let editor = AxEditor::new().ok()?;
-                                let origin = history_target(&editor, pid).ok()?;
-                                Some((editor, origin))
-                            });
-                            if ready.send(target.is_some()).is_err() {
-                                target = None;
-                            }
-                        }
-                        HistoryPasteRequest::Paste(version, result, context) => {
-                            let outcome = target
-                                .as_ref()
-                                .ok_or_else(crate::edit::paste_origin_changed)
-                                .and_then(|(editor, original)| {
-                                    paste_history(editor, original, version)
-                                });
-                            let _ = result.send(outcome);
-                            context.request_repaint();
-                        }
-                    }
-                }
-            })?;
-        Ok(Self {
-            requests,
-            captured: false,
-        })
-    }
-
-    pub(crate) fn capture(&mut self, pid: u32) {
-        let (ready, captured) = std::sync::mpsc::sync_channel(1);
-        self.captured = self
-            .requests
-            .send(HistoryPasteRequest::Capture(pid, ready))
-            .is_ok()
-            && captured
-                .recv_timeout(Duration::from_millis(600))
-                .unwrap_or(false);
-    }
-
-    pub(crate) fn paste(
-        &self,
-        pid: u32,
-        version: isize,
-        context: &eframe::egui::Context,
-    ) -> io::Result<std::sync::mpsc::Receiver<io::Result<()>>> {
-        if !self.captured {
-            return Err(io::Error::other(crate::locale::text(
-                "rust.errors.originUnavailable",
-                "The original window is unavailable",
-            )));
-        }
-        crate::restore_edit_origin(pid as usize)?;
-        let (result, receive) = std::sync::mpsc::channel();
-        self.requests
-            .send(HistoryPasteRequest::Paste(version, result, context.clone()))
-            .map_err(io::Error::other)?;
-        Ok(receive)
-    }
 }
 
 fn status(value: i32) -> io::Result<()> {
