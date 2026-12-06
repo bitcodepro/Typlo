@@ -419,7 +419,7 @@ mod platform {
             .name("typlo-clipboard".into())
             .spawn(move || {
                 if let Err(error) = watch(profile) {
-                    eprintln!("Typlo clipboard: {error}");
+                    crate::runtime_error!("Typlo clipboard: {error}");
                 }
             })?;
         Ok(())
@@ -467,7 +467,7 @@ mod platform {
                     match History::open(&profile) {
                         Ok(history) => store = Some(history),
                         Err(error) => {
-                            eprintln!("Typlo clipboard: {error}");
+                            crate::runtime_error!("Typlo clipboard: {error}");
                             return Ok(());
                         }
                     }
@@ -477,12 +477,12 @@ mod platform {
                     .expect("history opened")
                     .store(&clip, &settings)
                 {
-                    eprintln!("Typlo clipboard: {error}");
+                    crate::runtime_error!("Typlo clipboard: {error}");
                 }
                 Ok(())
             });
             if let Err(error) = result {
-                eprintln!("Typlo clipboard: {error}");
+                crate::runtime_error!("Typlo clipboard: {error}");
                 thread::sleep(Duration::from_secs(1));
             }
         }
@@ -529,7 +529,8 @@ mod platform {
             let text = board.stringForType(NSPasteboardTypeString)?;
             // UTF-16 code units are a lower bound on valid UTF-8 bytes.
             if !(1..=text_limit).contains(&text.length())
-                || !(1..=text_limit).contains(&text.lengthOfBytesUsingEncoding(NSUTF8StringEncoding))
+                || !(1..=text_limit)
+                    .contains(&text.lengthOfBytesUsingEncoding(NSUTF8StringEncoding))
             {
                 return None;
             }
@@ -583,6 +584,9 @@ mod platform {
 pub use platform::start;
 #[cfg(target_os = "linux")]
 pub use platform::{convert_clipboard, record, watch_wayland, wayland};
+#[cfg(target_os = "macos")]
+pub(crate) const DISMISS_HISTORY: [u8; 8] = [255; 8];
+
 pub fn open_history(profile: &Path) -> io::Result<std::process::Child> {
     open_history_at(profile, None)
 }

@@ -629,6 +629,7 @@ pub fn run(profile: &Path) -> io::Result<()> {
 }
 
 pub fn run_managed(profile: &Path, ready: Option<&Path>) -> io::Result<()> {
+    crate::runtime_log::initialize(profile, "resident");
     let instance = crate::unix_desktop::instance(profile)?;
     input::run(profile, ready, instance.signal.clone())
 }
@@ -648,12 +649,15 @@ pub(crate) fn history_origin() -> Option<[u32; 2]> {
 
 #[cfg(feature = "gui")]
 pub(crate) fn paste_history(pid: u32) -> io::Result<()> {
-    crate::restore_edit_origin(pid as usize)?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
+    let deadline = Instant::now() + Duration::from_millis(1200);
     let pid = i32::try_from(pid).map_err(io::Error::other)?;
-    let editor = AxEditor::new()?;
+    let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
     loop {
-        if editor.pid().ok() == Some(pid) {
+        if workspace
+            .frontmostApplication()
+            .is_some_and(|app| app.processIdentifier() == pid)
+            && input::paste_modifiers_released()
+        {
             return input::paste_to(pid);
         }
         if std::time::Instant::now() >= deadline {

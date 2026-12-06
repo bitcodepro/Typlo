@@ -18,7 +18,43 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-pub(super) type HistoryWindow = Arc<Mutex<Option<Child>>>;
+pub(super) type HistoryWindow = Arc<Mutex<History>>;
+
+#[derive(Default)]
+pub(super) struct History {
+    child: Option<Child>,
+    origin: Option<u32>,
+}
+
+impl History {
+    pub fn show(&mut self, profile: &Path, origin: Option<[u32; 2]>) -> io::Result<()> {
+        let previous_child = self.child.as_ref().map(Child::id);
+        crate::unix_clipboard::history_action_with_origin(profile, &mut self.child, origin)?;
+        let origin = origin.map(|[_, pid]| pid);
+        if origin != previous_child || previous_child.is_none() {
+            self.origin = origin;
+        }
+        Ok(())
+    }
+
+    pub fn dismiss_if_unfocused(&mut self, foreground: u32) -> io::Result<()> {
+        use std::io::Write;
+        if self.origin != Some(foreground) {
+            return Ok(());
+        }
+        if let Some(child) = self.child.as_mut()
+            && child.id() != foreground
+            && child.try_wait()?.is_none()
+            && let Some(input) = child.stdin.as_mut()
+        {
+            match input.write_all(&crate::unix_clipboard::DISMISS_HISTORY) {
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
+                result => result?,
+            }
+        }
+        Ok(())
+    }
+}
 
 pub(super) fn request_stop() {
     if let Some(main) = MainThreadMarker::new() {
@@ -63,7 +99,7 @@ define_class!(
             if settings.as_mut().is_none_or(|child| !matches!(child.try_wait(), Ok(None))) {
                 match crate::jobs::gui().and_then(|exe| Command::new(exe).arg(if cfg!(feature = "gui") { "--settings" } else { "--profile" }).arg(&state.profile).spawn()) {
                     Ok(child) => *settings = Some(child),
-                    Err(error) => eprintln!("Typlo settings: {error}"),
+                    Err(error) => crate::runtime_error!("Typlo settings: {error}"),
                 }
             }
         }
@@ -71,10 +107,11 @@ define_class!(
         #[unsafe(method(openTyploHistory:))]
         fn open_history(&self, _: Option<&AnyObject>) {
             let state = self.ivars();
+            let origin = crate::macos::history_origin();
             if let Ok(mut history) = state.history.lock()
-                && let Err(error) = crate::unix_clipboard::history_action_with_origin(&state.profile, &mut history, crate::macos::history_origin())
+                && let Err(error) = history.show(&state.profile, origin)
             {
-                eprintln!("Typlo clipboard: {error}");
+                crate::runtime_error!("Typlo clipboard: {error}");
             }
         }
 
@@ -83,7 +120,7 @@ define_class!(
             if let Some(action) = usize::try_from(sender.tag()).ok().and_then(|tag| TrayAction::ALL.get(tag))
                 && let Err(error) = action.run(&self.ivars().profile)
             {
-                eprintln!("Typlo tray: {error}");
+                crate::runtime_error!("Typlo tray: {error}");
             }
         }
     }
@@ -169,4 +206,37 @@ impl Drop for Tray {
     fn drop(&mut self) {
         self.bar.removeStatusItem(&self.item);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_original_foreground_app_dismisses_an_unfocused_history() {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let child = Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let child_pid = child.id();
+    let origin = child_pid.saturating_add(1);
+    let mut history = History {
+        child: Some(child),
+        origin: Some(origin),
+    };
+    history.dismiss_if_unfocused(child_pid).unwrap();
+    history.dismiss_if_unfocused(origin).unwrap();
+
+    let mut child = history.child.take().unwrap();
+    drop(child.stdin.take());
+    let mut commands = Vec::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut commands)
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(commands, crate::unix_clipboard::DISMISS_HISTORY);
 }

@@ -14,8 +14,8 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicU8, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock, RwLock,
+        atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
     },
     time::{Duration, Instant},
@@ -30,20 +30,44 @@ const PAIR: u64 = 0x0006_0000;
 const EVENT_TAG: u32 = 42;
 const RELEASE_TAG: i64 = 0x5459_504c_4f45_4449;
 const QUIT_TAG: i64 = 0x5459_504c_5155_4954;
+const ESCAPE_KEY: u16 = 53;
+const MAX_BUFFERED_EVENTS: usize = 32;
+const EDIT_INPUT_BUDGET_MS: u64 = 350;
+const EDIT_SUSPENDED: u8 = 4;
+const EDIT_STARTING: u8 = 5;
 static EDITING: AtomicU8 = AtomicU8::new(0);
+static EDIT_DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
+
+fn elapsed_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn should_release_buffer(escape: bool, count: usize, now_ms: u64, deadline_ms: u64) -> bool {
+    escape || count >= MAX_BUFFERED_EVENTS || now_ms >= deadline_ms
+}
+
+fn suspend_input_buffer() {
+    let _ = EDITING.fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+        matches!(state, 1 | 2).then_some(EDIT_SUSPENDED)
+    });
+}
 
 pub(super) struct EditLease;
 
 impl EditLease {
     pub fn acquire() -> io::Result<Self> {
         EDITING
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(0, EDIT_STARTING, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| io::Error::from(io::ErrorKind::Interrupted))?;
+        EDIT_DEADLINE_MS.store(elapsed_ms() + EDIT_INPUT_BUDGET_MS, Ordering::Release);
+        EDITING.store(1, Ordering::Release);
         Ok(Self)
     }
 
     pub fn quiet(&self) -> bool {
         EDITING.load(Ordering::Acquire) == 1
+            && elapsed_ms() < EDIT_DEADLINE_MS.load(Ordering::Acquire)
     }
 }
 
@@ -84,6 +108,7 @@ unsafe extern "C" {
     fn CGEventSetIntegerValueField(event: Raw, field: u32, value: i64);
     fn CGEventPost(location: u32, event: Raw);
     fn CGEventPostToPid(pid: i32, event: Raw);
+    fn CGPreflightPostEventAccess() -> bool;
     fn CGEventTapPostEvent(proxy: Raw, event: Raw);
     fn CGEventKeyboardGetUnicodeString(
         event: Raw,
@@ -93,7 +118,18 @@ unsafe extern "C" {
     );
 }
 
+#[cfg(feature = "gui")]
+pub(super) fn paste_modifiers_released() -> bool {
+    (unsafe { CGEventSourceFlagsState(0) }) & MODIFIER_FLAGS == 0
+}
+
 pub(super) fn paste_to(pid: i32) -> io::Result<()> {
+    if !unsafe { CGPreflightPostEventAccess() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Allow Typlo in macOS Accessibility settings to send Paste",
+        ));
+    }
     const V: u16 = 9;
     const COMMAND: u64 = 1 << 20;
     let down = Cf::take(unsafe { CGEventCreateKeyboardEvent(NULL, V, true) })?;
@@ -210,10 +246,12 @@ struct Tap {
     pair: bool,
     other_key: bool,
     port: Raw,
+    mouse_port: Raw,
     buffered: Vec<Cf>,
 }
 
 enum Message {
+    DismissUnfocusedHistory,
     Command(Operation, usize),
     Key(Input, i32, usize),
 }
@@ -247,7 +285,25 @@ fn replay(state: &mut Tap, proxy: Raw) {
             unsafe { CGEventTapPostEvent(proxy, event.get()) };
         }
     }
-    EDITING.store(0, Ordering::Release);
+    let _ = EDITING.compare_exchange(3, 0, Ordering::AcqRel, Ordering::Acquire);
+}
+
+unsafe extern "C" fn observe_mouse(_: Raw, kind: u32, event: Raw, context: *mut c_void) -> Raw {
+    // Listening without intercepting keeps clicks independent of Typlo's responsiveness.
+    let state = unsafe { &mut *context.cast::<Tap>() };
+    if kind >= u32::MAX - 1 {
+        unsafe { CGEventTapEnable(state.mouse_port, true) };
+        return event;
+    }
+    state.other_key |= unsafe { CGEventGetFlags(event) } & MODIFIER_FLAGS != 0;
+    let revision = state
+        .revision
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    let _ = state
+        .sender
+        .try_send(Message::Key(Input::Reset, 0, revision));
+    event
 }
 
 unsafe extern "C" fn callback(proxy: Raw, kind: u32, event: Raw, context: *mut c_void) -> Raw {
@@ -259,6 +315,7 @@ unsafe extern "C" fn callback(proxy: Raw, kind: u32, event: Raw, context: *mut c
         state.other_key = false;
         state.revision.fetch_add(1, Ordering::AcqRel);
         unsafe { CGEventTapEnable(state.port, true) };
+        suspend_input_buffer();
         replay(state, proxy);
         return event;
     }
@@ -276,15 +333,28 @@ unsafe extern "C" fn callback(proxy: Raw, kind: u32, event: Raw, context: *mut c
     if EDITING.load(Ordering::Acquire) == 3 {
         replay(state, proxy);
     }
-    if keyboard
-        && matches!(EDITING.load(Ordering::Acquire), 1 | 2)
-        && let Ok(copy) = Cf::take(unsafe { CGEventCreateCopy(event) })
-    {
-        let _ = EDITING.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire);
-        state.buffered.push(copy);
-        return NULL;
-    }
     let flags = unsafe { CGEventGetFlags(event) } & MODIFIER_FLAGS;
+    let escape = kind == KEY_DOWN
+        && flags == 0
+        && unsafe { CGEventGetIntegerValueField(event, 9) } == i64::from(ESCAPE_KEY);
+    if matches!(EDITING.load(Ordering::Acquire), 1 | 2) {
+        if should_release_buffer(
+            escape,
+            state.buffered.len(),
+            elapsed_ms(),
+            EDIT_DEADLINE_MS.load(Ordering::Acquire),
+        ) {
+            suspend_input_buffer();
+            replay(state, proxy);
+        } else if let Ok(copy) = Cf::take(unsafe { CGEventCreateCopy(event) }) {
+            let _ = EDITING.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire);
+            state.buffered.push(copy);
+            return NULL;
+        }
+    }
+    if escape {
+        let _ = state.sender.try_send(Message::DismissUnfocusedHistory);
+    }
     if kind == FLAGS {
         state.pair |= flags == PAIR && !state.other_key;
         if flags & !PAIR != 0 {
@@ -313,14 +383,6 @@ unsafe extern "C" fn callback(proxy: Raw, kind: u32, event: Raw, context: *mut c
         return event;
     }
     if !matches!(kind, KEY_DOWN | KEY_UP) {
-        state.other_key |= flags != 0;
-        let revision = state
-            .revision
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
-        let _ = state
-            .sender
-            .try_send(Message::Key(Input::Reset, 0, revision));
         return event;
     }
     let Ok(key) = u16::try_from(unsafe { CGEventGetIntegerValueField(event, 9) }) else {
@@ -382,7 +444,7 @@ pub(super) fn run(
     let bindings = Arc::new(RwLock::new(Bindings::new(&settings)?));
     let revision = Arc::new(AtomicUsize::new(0));
     let (sender, receiver) = mpsc::sync_channel(64);
-    let history = Arc::new(Mutex::new(None));
+    let history = Arc::new(Mutex::new(super::tray::History::default()));
     let tray = super::tray::Tray::new(profile, Arc::clone(&history))?;
     let mut context = Tap {
         bindings: Arc::clone(&bindings),
@@ -392,9 +454,10 @@ pub(super) fn run(
         pair: false,
         other_key: false,
         port: NULL,
+        mouse_port: NULL,
         buffered: Vec::new(),
     };
-    let events = [KEY_DOWN, KEY_UP, FLAGS, 1, 3, 25]
+    let events = [KEY_DOWN, KEY_UP, FLAGS]
         .into_iter()
         .fold(0, |mask, kind| mask | (1u64 << kind));
     let port = Cf::take(unsafe {
@@ -408,6 +471,25 @@ pub(super) fn run(
     })?;
     context.port = port.get();
     let source = Cf::take(unsafe { CFMachPortCreateRunLoopSource(NULL, port.get(), 0) })?;
+    let mouse_events = (1u64 << 1) | (1u64 << 3) | (1u64 << 25);
+    let mouse = Cf::take(unsafe {
+        CGEventTapCreate(
+            1,
+            0,
+            1,
+            mouse_events,
+            observe_mouse,
+            (&mut context as *mut Tap).cast(),
+        )
+    })
+    .and_then(|port| {
+        let source = Cf::take(unsafe { CFMachPortCreateRunLoopSource(NULL, port.get(), 0) })?;
+        context.mouse_port = port.get();
+        Ok((port, source))
+    });
+    if let Err(error) = &mouse {
+        crate::runtime_error!("Typlo mouse observation unavailable: {error}");
+    }
     crate::unix_clipboard::start(profile)?;
     let profile = profile.to_owned();
     let (started, startup) = mpsc::channel();
@@ -426,7 +508,7 @@ pub(super) fn run(
                 &mut started,
             );
             if let Err(error) = &result {
-                eprintln!("Typlo macOS: {error}");
+                crate::runtime_error!("Typlo macOS: {error}");
                 if started.is_none() {
                     let _ = post_control(QUIT_TAG);
                 }
@@ -437,16 +519,26 @@ pub(super) fn run(
     unsafe {
         CFRunLoopAddSource(run_loop, source.get(), kCFRunLoopCommonModes);
         CGEventTapEnable(port.get(), true);
+        if let Ok((mouse_port, mouse_source)) = &mouse {
+            CFRunLoopAddSource(run_loop, mouse_source.get(), kCFRunLoopCommonModes);
+            CGEventTapEnable(mouse_port.get(), true);
+        }
     }
     let ready_result = confirm_keyboard_startup(&startup, ready, || unsafe {
         CGEventTapIsEnabled(port.get())
     });
     if ready_result.is_ok() {
+        crate::runtime_log::write("INFO", format_args!("macOS keyboard handler ready"));
         tray.run();
+        crate::runtime_log::write("INFO", format_args!("macOS resident stopped"));
     }
     unsafe {
         CFMachPortInvalidate(port.get());
         CFRunLoopRemoveSource(run_loop, source.get(), kCFRunLoopCommonModes);
+        if let Ok((mouse_port, mouse_source)) = &mouse {
+            CFMachPortInvalidate(mouse_port.get());
+            CFRunLoopRemoveSource(run_loop, mouse_source.get(), kCFRunLoopCommonModes);
+        }
     }
     drop(context);
     ready_result?;
@@ -542,7 +634,7 @@ fn process(
     let mut keyboard = Keyboard::load()?;
     let mut inhibit = crate::unix_desktop::Inhibit::default();
     if let Err(error) = inhibit.apply(settings.keep_screen_on) {
-        eprintln!("Typlo desktop: {error}");
+        crate::runtime_error!("Typlo desktop: {error}");
     }
     let mut session = Session::default();
     let mut spelling: Option<SpellingJob> = None;
@@ -575,7 +667,7 @@ fn process(
                 Ok(None) => {}
                 Ok(Some(_)) => capture = None,
                 Err(error) => {
-                    eprintln!("Typlo screenshot: {error}");
+                    crate::runtime_error!("Typlo screenshot: {error}");
                     capture = None;
                 }
             }
@@ -589,6 +681,14 @@ fn process(
             200
         };
         match receiver.recv_timeout(Duration::from_millis(wait)) {
+            Ok(Message::DismissUnfocusedHistory) => {
+                if let Some([_, foreground]) = super::history_origin()
+                    && let Ok(mut history) = history.lock()
+                    && let Err(error) = history.dismiss_if_unfocused(foreground)
+                {
+                    crate::runtime_error!("Typlo clipboard dismissal: {error}");
+                }
+            }
             Ok(Message::Key(input, pid, sequence)) => {
                 automatic = None;
                 if matches!(tools, Some(ToolJob::Choice(_))) {
@@ -647,7 +747,7 @@ fn process(
                     if capture.is_none() {
                         match screenshot(action) {
                             Ok(child) => capture = Some(child),
-                            Err(error) => eprintln!("Typlo screenshot: {error}"),
+                            Err(error) => crate::runtime_error!("Typlo screenshot: {error}"),
                         }
                     }
                     continue;
@@ -655,13 +755,9 @@ fn process(
                 if matches!(command, Operation::Command(Action::History)) {
                     let origin = super::history_origin();
                     if let Ok(mut history) = history.lock()
-                        && let Err(error) = crate::unix_clipboard::history_action_with_origin(
-                            &profile,
-                            &mut history,
-                            origin,
-                        )
+                        && let Err(error) = history.show(&profile, origin)
                     {
-                        eprintln!("Typlo clipboard: {error}");
+                        crate::runtime_error!("Typlo clipboard: {error}");
                     }
                     continue;
                 }
@@ -735,7 +831,7 @@ fn process(
                         io::ErrorKind::Interrupted | io::ErrorKind::Unsupported
                     )
                 {
-                    eprintln!("Typlo macOS command: {error}");
+                    crate::runtime_error!("Typlo macOS command: {error}");
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
@@ -788,7 +884,7 @@ fn process(
                             io::ErrorKind::Unsupported | io::ErrorKind::Interrupted
                         ) =>
                     {
-                        eprintln!("Typlo macOS automatic edit: {error}");
+                        crate::runtime_error!("Typlo macOS automatic edit: {error}");
                     }
                     Err(_) => {}
                 }
@@ -817,7 +913,7 @@ fn process(
                     io::ErrorKind::Interrupted | io::ErrorKind::Unsupported
                 )
             {
-                eprintln!("Typlo macOS spelling: {error}");
+                crate::runtime_error!("Typlo macOS spelling: {error}");
             }
         }
         if matches!(&tools, Some(ToolJob::Choice(choice)) if !choice.current(&editor)) {
@@ -833,7 +929,7 @@ fn process(
                     io::ErrorKind::Interrupted | io::ErrorKind::Unsupported
                 )
             {
-                eprintln!("Typlo macOS selection tools: {error}");
+                crate::runtime_error!("Typlo macOS selection tools: {error}");
             }
         }
         if last_check.elapsed() >= Duration::from_secs(2) {
@@ -855,7 +951,7 @@ fn process(
                     settings = next;
                     snippets = Snippets::compile_for(&settings.snippets, &groups()?)?;
                     if let Err(error) = inhibit.apply(settings.keep_screen_on) {
-                        eprintln!("Typlo desktop: {error}");
+                        crate::runtime_error!("Typlo desktop: {error}");
                     }
                 }
                 stored = next;
@@ -1246,4 +1342,19 @@ fn screenshot_shortcuts_are_bound_to_fn_and_the_native_mac_actions() {
                 })
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn input_releases_on_escape_timeout_or_a_full_buffer() {
+    let deadline = EDIT_INPUT_BUDGET_MS;
+    assert!(!should_release_buffer(false, 1, deadline - 1, deadline));
+    assert!(should_release_buffer(true, 1, 0, deadline));
+    assert!(should_release_buffer(false, 1, deadline, deadline));
+    assert!(should_release_buffer(
+        false,
+        MAX_BUFFERED_EVENTS,
+        0,
+        deadline
+    ));
 }

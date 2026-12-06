@@ -40,9 +40,7 @@ pub fn run(profile: PathBuf, origin: Option<[u32; 2]>) -> Result<(), Box<dyn std
         },
         Box::new(move |creation| {
             #[cfg(target_os = "macos")]
-            creation
-                .egui_ctx
-                .send_viewport_cmd(egui::ViewportCommand::Focus);
+            focus_history(&creation.egui_ctx);
             crate::appearance::configure(&creation.egui_ctx);
             crate::locale::theme(&creation.egui_ctx, appearance.ui_theme);
             crate::locale::fonts(&creation.egui_ctx, &appearance.ui_language);
@@ -52,6 +50,12 @@ pub fn run(profile: PathBuf, origin: Option<[u32; 2]>) -> Result<(), Box<dyn std
                 let mut stdin = io::stdin().lock();
                 let mut message = [0; 8];
                 while stdin.read_exact(&mut message).is_ok() {
+                    #[cfg(target_os = "macos")]
+                    if message == crate::unix_clipboard::DISMISS_HISTORY {
+                        gui.send_viewport_cmd(egui::ViewportCommand::Close);
+                        gui.request_repaint();
+                        break;
+                    }
                     let window = u32::from_le_bytes(message[..4].try_into().unwrap());
                     let pid = u32::from_le_bytes(message[4..].try_into().unwrap());
                     if signal
@@ -69,6 +73,8 @@ pub fn run(profile: PathBuf, origin: Option<[u32; 2]>) -> Result<(), Box<dyn std
                 clipboard,
                 commands,
                 origin,
+                #[cfg(target_os = "macos")]
+                paste_result: None,
                 move_up,
                 entries: Vec::new(),
                 viewer: None,
@@ -92,12 +98,22 @@ pub fn run(profile: PathBuf, origin: Option<[u32; 2]>) -> Result<(), Box<dyn std
     Ok(())
 }
 
+fn focus_history(ctx: &egui::Context) {
+    #[cfg(target_os = "macos")]
+    if let Some(main) = objc2::MainThreadMarker::new() {
+        objc2_app_kit::NSApplication::sharedApplication(main).activate();
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+}
+
 struct View {
     profile: PathBuf,
     store: History,
     clipboard: arboard::Clipboard,
     commands: mpsc::Receiver<Option<[u32; 2]>>,
     origin: Option<[u32; 2]>,
+    #[cfg(target_os = "macos")]
+    paste_result: Option<(i64, mpsc::Receiver<io::Result<()>>)>,
     move_up: bool,
     entries: Vec<Entry>,
     viewer: Option<Viewer>,
@@ -134,6 +150,45 @@ enum Action {
     Ocr(i64),
 }
 
+fn consume_paste_digit(input: &mut egui::InputState, digit: egui::Key) -> bool {
+    use crate::appearance::consume_shortcut_key;
+    use egui::Modifiers;
+
+    consume_shortcut_key(input, Modifiers::CTRL, digit)
+        || (cfg!(target_os = "macos") && consume_shortcut_key(input, Modifiers::COMMAND, digit))
+}
+
+#[cfg(target_os = "macos")]
+#[cfg(test)]
+#[test]
+fn mac_history_paste_digits_accept_control_and_command_only() {
+    use egui::{Event, Key, Modifiers};
+    for (key, modifiers, expected) in [
+        (Key::Num1, Modifiers::CTRL, true),
+        (Key::Num2, Modifiers::MAC_CMD | Modifiers::COMMAND, true),
+        (Key::Num2, Modifiers::NONE, false),
+        (Key::Num1, Modifiers::CTRL | Modifiers::SHIFT, false),
+    ] {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            events: vec![Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            assert_eq!(
+                ui.input_mut(|input| consume_paste_digit(input, key)),
+                expected
+            );
+        });
+    }
+}
+
 impl View {
     fn write_clipboard(&mut self, id: i64, plain: bool) -> io::Result<()> {
         let value = self.store.load(id)?.ok_or_else(|| {
@@ -161,13 +216,23 @@ impl View {
     }
 
     fn paste(&mut self, id: i64, plain: bool, ui: &egui::Ui) -> io::Result<bool> {
+        #[cfg(target_os = "macos")]
+        if self.paste_result.is_some() {
+            return Ok(true);
+        }
         self.write_clipboard(id, plain)?;
         #[cfg(target_os = "macos")]
         if let Some([_, pid]) = self.origin.filter(|[_, pid]| *pid != std::process::id()) {
-            crate::macos::paste_history(pid)?;
-            self.origin = None;
-            self.store.touch(id, self.move_up)?;
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            crate::restore_edit_origin(pid as usize)?;
+            let (send, receive) = mpsc::channel();
+            let ctx = ui.ctx().clone();
+            std::thread::Builder::new()
+                .name("typlo-history-paste".into())
+                .spawn(move || {
+                    let _ = send.send(crate::macos::paste_history(pid));
+                    ctx.request_repaint();
+                })?;
+            self.paste_result = Some((id, receive));
             return Ok(true);
         }
         #[cfg(target_os = "linux")]
@@ -201,6 +266,34 @@ impl View {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "macos")]
+        if let Some((id, receive)) = &self.paste_result {
+            let result = match receive.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(io::Error::other("Paste worker stopped")))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                let id = *id;
+                self.paste_result = None;
+                match result {
+                    Ok(()) => {
+                        self.origin = None;
+                        let _ = self.store.touch(id, self.move_up);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(error) => {
+                        crate::runtime_error!("Clipboard history could not paste: {error}");
+                        self.status = format!(
+                            "Could not paste into the original app: {error}. The item is on the clipboard."
+                        );
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                }
+            }
+        }
         if let Some(search) = &self.search
             && let Ok(result) = search.try_recv()
         {
@@ -381,7 +474,7 @@ impl eframe::App for View {
                 self.focus_search = true;
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+                focus_history(ui.ctx());
                 self.refresh = true;
             } else {
                 match self
@@ -417,7 +510,7 @@ impl eframe::App for View {
         let ocr_pending = self.ocr.is_some();
         #[cfg(not(target_os = "linux"))]
         let ocr_pending = false;
-        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+        if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             if self.viewer.is_some() {
                 self.viewer = None;
                 self.focus_search = true;
@@ -534,7 +627,8 @@ impl eframe::App for View {
                         .into_iter()
                         .zip(&self.entries)
                         .find_map(|(digit, item)| {
-                            key(M::CTRL, digit).then_some(Action::Paste(item.id, false))
+                            ui.input_mut(|input| consume_paste_digit(input, digit))
+                                .then_some(Action::Paste(item.id, false))
                         })
                     };
                     #[cfg(target_os = "linux")]
@@ -555,12 +649,71 @@ impl eframe::App for View {
                     .max_height(list_height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.;
+                        let row_padding = egui::vec2(8., 7.);
+                        let badge_size = 20.;
+                        let preview_indent = 28.;
+                        let preview_end_padding = 27.;
                         for index in 0..shown {
                             let entry = self.entries[index].clone();
+                            let width = ui.available_width();
+                            let content_width =
+                                (width - row_padding.x - preview_indent - preview_end_padding)
+                                    .max(1.);
+                            let text_preview = (entry.kind != 2).then(|| {
+                                let text = entry
+                                    .preview
+                                    .lines()
+                                    .take(4)
+                                    .map(|line| {
+                                        if entry.kind == 3 {
+                                            let name = std::path::Path::new(line)
+                                                .file_name()
+                                                .and_then(|name| name.to_str())
+                                                .unwrap_or(line);
+                                            format!("📄 {name}")
+                                        } else {
+                                            line.replace('\t', " ")
+                                        }
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                let mut layout = egui::text::LayoutJob::simple(
+                                    text,
+                                    egui::FontId::proportional(13.5),
+                                    ui.visuals().text_color(),
+                                    content_width,
+                                );
+                                layout.wrap.max_rows = 4;
+                                ui.fonts_mut(|fonts| fonts.layout_job(layout))
+                            });
+                            let image_preview =
+                                self.thumbnails.get(&entry.id).and_then(Option::as_ref).map(
+                                    |texture| {
+                                        let source = egui::load::SizedTexture::from_handle(texture);
+                                        let image = egui::Image::new(source)
+                                            .max_height(110.)
+                                            .max_width(content_width.min(360.))
+                                            .corner_radius(5);
+                                        let size = image.calc_size(
+                                            egui::vec2(content_width, 110.),
+                                            Some(texture.size_vec2()),
+                                        );
+                                        (image, size)
+                                    },
+                                );
+                            let preview_height = text_preview.as_ref().map_or_else(
+                                || {
+                                    image_preview
+                                        .as_ref()
+                                        .map_or(badge_size, |(_, size)| size.y + 2.)
+                                },
+                                |text| text.size().y,
+                            );
                             let (rect, row) = ui.allocate_exact_size(
                                 egui::vec2(
-                                    ui.available_width(),
-                                    if entry.kind == 2 { 138. } else { 86. },
+                                    width,
+                                    preview_height.max(badge_size) + 2. * row_padding.y,
                                 ),
                                 egui::Sense::click(),
                             );
@@ -576,20 +729,16 @@ impl eframe::App for View {
                             if row.double_clicked() {
                                 operation = Some(Action::Paste(entry.id, false));
                             }
-                            if self.selected == index || row.hovered() {
-                                let color = if self.selected == index {
-                                    ui.visuals().selection.bg_fill
-                                } else {
-                                    ui.visuals().widgets.hovered.bg_fill
-                                };
-                                ui.painter().rect_filled(rect, 8, color);
+                            if self.selected == index {
+                                ui.painter()
+                                    .rect_filled(rect, 8, ui.visuals().selection.bg_fill);
                             }
-                            let left = rect.left() + 8.;
-                            let top = rect.top() + 7.;
+                            let left = rect.left() + row_padding.x;
+                            let top = rect.top() + row_padding.y;
                             if index < 9 {
                                 let badge = egui::Rect::from_min_size(
                                     egui::pos2(left, top),
-                                    egui::vec2(20., 20.),
+                                    egui::Vec2::splat(badge_size),
                                 );
                                 ui.painter().rect_filled(
                                     badge,
@@ -614,65 +763,43 @@ impl eframe::App for View {
                                 );
                             }
                             let content = egui::Rect::from_min_max(
-                                egui::pos2(left + 28., top),
-                                egui::pos2(rect.right() - 27., rect.bottom() - 2.),
+                                egui::pos2(left + preview_indent, top),
+                                egui::pos2(
+                                    rect.right() - preview_end_padding,
+                                    rect.bottom() - row_padding.y,
+                                ),
                             );
-                            ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
-                                ui.set_clip_rect(ui.clip_rect().intersect(content));
-                                if entry.kind == 2 {
+                            if let Some(text) = text_preview {
+                                ui.painter().with_clip_rect(content).galley(
+                                    content.min,
+                                    text,
+                                    ui.visuals().text_color(),
+                                );
+                            } else {
+                                if image_preview.is_none() {
                                     self.thumbnail(entry.id, ui.ctx());
-                                    match self.thumbnails.get(&entry.id) {
-                                        Some(Some(image)) => {
-                                            egui::Frame::new()
-                                                .stroke(border)
-                                                .corner_radius(6)
-                                                .show(ui, |ui| {
-                                                    ui.add(
-                                                        egui::Image::new(image)
-                                                            .max_height(110.)
-                                                            .max_width(360.)
-                                                            .corner_radius(5),
-                                                    );
-                                                });
-                                        }
-                                        Some(None) => {
-                                            ui.label(tr(
-                                                "history.loadFailed",
-                                                "Image preview unavailable",
-                                            ));
-                                        }
-                                        None => {
-                                            ui.spinner();
-                                        }
-                                    }
-                                } else {
-                                    let text = entry
-                                        .preview
-                                        .lines()
-                                        .take(4)
-                                        .map(|line| {
-                                            if entry.kind == 3 {
-                                                let name = std::path::Path::new(line)
-                                                    .file_name()
-                                                    .and_then(|name| name.to_str())
-                                                    .unwrap_or(line);
-                                                format!("📄 {name}")
-                                            } else {
-                                                line.replace('\t', " ")
-                                            }
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join("\n");
-                                    let mut layout = egui::text::LayoutJob::simple(
-                                        text,
-                                        egui::FontId::proportional(13.5),
-                                        ui.visuals().text_color(),
-                                        ui.available_width(),
-                                    );
-                                    layout.wrap.max_rows = 4;
-                                    ui.label(layout);
                                 }
-                            });
+                                let mut ui = ui.new_child(
+                                    egui::UiBuilder::new().id_salt(entry.id).max_rect(content),
+                                );
+                                ui.set_clip_rect(ui.clip_rect().intersect(content));
+                                if let Some((image, _)) = image_preview {
+                                    egui::Frame::new()
+                                        .stroke(border)
+                                        .corner_radius(6)
+                                        .show(&mut ui, |ui| ui.add(image));
+                                } else if self.thumbnails.contains_key(&entry.id) {
+                                    ui.add(
+                                        egui::Label::new(tr(
+                                            "history.loadFailed",
+                                            "Image preview unavailable",
+                                        ))
+                                        .selectable(false),
+                                    );
+                                } else {
+                                    ui.spinner();
+                                }
+                            }
                             row.context_menu(|ui| {
                                 let mut command = |label, shortcut, action| {
                                     if ui
