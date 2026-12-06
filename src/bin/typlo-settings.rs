@@ -111,6 +111,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return typlo_rust::unix_history_view::run(profile, origin);
     }
     #[cfg(target_os = "macos")]
+    if mode
+        .as_deref()
+        .is_some_and(|mode| mode == "--snippet-error")
+    {
+        let profile = ui_profile(args.next())?;
+        typlo_rust::locale::load(&profile);
+        let message = args.next().unwrap_or_default();
+        typlo_rust::mac_popups::snippet_error(&message.to_string_lossy());
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
     if let Some(mode @ ("--clipboard-images" | "--snippet-menu")) =
         mode.as_deref().and_then(std::ffi::OsStr::to_str)
     {

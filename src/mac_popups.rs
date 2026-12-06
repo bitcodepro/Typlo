@@ -9,6 +9,23 @@ use std::{
     path::PathBuf,
 };
 
+pub fn snippet_error(message: &str) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSAlert, NSApplication};
+    use objc2_foundation::NSString;
+    if let Some(main) = MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(main);
+        app.activate();
+        let alert = NSAlert::new(main);
+        alert.setMessageText(&NSString::from_str(tr(
+            "rust.snippet.menu",
+            "Open snippet menu",
+        )));
+        alert.setInformativeText(&NSString::from_str(message));
+        alert.runModal();
+    }
+}
+
 pub fn run(profile: PathBuf, mode: &str) -> Result<(), Box<dyn std::error::Error>> {
     let settings = crate::locale::load(&profile);
     let snippets = mode == "--snippet-menu";

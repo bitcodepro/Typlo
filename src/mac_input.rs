@@ -868,6 +868,13 @@ fn process(
             }) && error.kind() != io::ErrorKind::Interrupted
             {
                 crate::runtime_error!("Typlo snippet menu: {error}");
+                if let Ok(gui) = crate::jobs::gui() {
+                    let _ = std::process::Command::new(gui)
+                        .arg("--snippet-error")
+                        .arg(&profile)
+                        .arg(error.to_string())
+                        .spawn();
+                }
             }
             editor.lease = None;
             editor.guard = None;
@@ -1508,7 +1515,9 @@ fn execute(
     let language = match command {
         Operation::Command(Action::Convert) => session.convert(editor, &groups, active)?,
         Operation::Command(Action::Undo) => {
-            session.undo(editor)?;
+            if !editor.undo_interrupted_insertion()? {
+                session.undo(editor)?;
+            }
             None
         }
         Operation::Command(Action::Case) => session.transform(editor, |text, _| {
