@@ -944,14 +944,7 @@ fn process(
                 }
                 Ok(())
             }) {
-                crate::runtime_error!("Typlo snippet menu: {error}");
-                if let Ok(gui) = crate::jobs::gui() {
-                    let _ = std::process::Command::new(gui)
-                        .arg("--snippet-error")
-                        .arg(&profile)
-                        .arg(error.to_string())
-                        .spawn();
-                }
+                report_snippet_error(&profile, &error);
             }
             editor.lease = None;
             editor.guard = None;
@@ -1195,6 +1188,15 @@ fn process(
                         last_automatic,
                     )
                     .map(|job| tools = job)
+                } else if matches!(command, Operation::Command(Action::Undo)) {
+                    match editor.undo_interrupted_insertion() {
+                        Ok(true) => Ok(()),
+                        Ok(false) => session.undo(&mut editor).map(|_| ()),
+                        Err(error) => {
+                            report_snippet_error(&profile, &error);
+                            Ok(())
+                        }
+                    }
                 } else {
                     execute(&settings, &keyboard, &mut editor, &mut session, command)
                 };
@@ -1607,6 +1609,20 @@ impl SpellingJob {
     }
 }
 
+fn report_snippet_error(profile: &Path, error: &io::Error) {
+    crate::runtime_error!("Typlo snippet: {error}");
+    #[cfg(not(feature = "gui"))]
+    let _ = profile;
+    #[cfg(feature = "gui")]
+    if let Ok(gui) = crate::jobs::gui() {
+        let _ = std::process::Command::new(gui)
+            .arg("--snippet-error")
+            .arg(profile)
+            .arg(error.to_string())
+            .spawn();
+    }
+}
+
 fn execute(
     settings: &config::Config,
     keyboard: &Keyboard,
@@ -1637,12 +1653,6 @@ fn execute(
     }
     let language = match command {
         Operation::Command(Action::Convert) => session.convert(editor, &groups, active)?,
-        Operation::Command(Action::Undo) => {
-            if !editor.undo_interrupted_insertion()? {
-                session.undo(editor)?;
-            }
-            None
-        }
         Operation::Command(Action::Case) => session.transform(editor, |text, _| {
             Some((crate::text_tools::cycle_case(text), None))
         })?,

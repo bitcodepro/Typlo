@@ -388,14 +388,22 @@ struct InterruptedInsertion<T> {
 }
 
 impl<T: Eq> InterruptedInsertion<T> {
-    fn inserted_range(&self, current: &Snapshot<T>) -> Option<Range<usize>> {
-        if (current == &self.confirmed || current == &self.sent)
-            && current.selection.is_empty()
-            && current.selection.start > self.start
-        {
-            return Some(self.start..current.selection.start);
+    fn inserted_range(&self, current: &Snapshot<T>) -> io::Result<Option<Range<usize>>> {
+        if current.target != self.confirmed.target {
+            return Ok(None);
         }
-        None
+        // The recorded caret bounds the inserted prefix. The current selection
+        // may have moved when the user clicked back into the original field.
+        let recorded = [&self.confirmed, &self.sent]
+            .into_iter()
+            .find(|recorded| current.document == recorded.document)
+            .ok_or_else(|| {
+                io::Error::other(crate::locale::text(
+                    "rust.snippet.undoChanged",
+                    "The original text changed. Typlo could not safely undo the partial insertion.",
+                ))
+            })?;
+        Ok(Some(self.start..recorded.selection.start))
     }
 }
 
@@ -484,9 +492,12 @@ impl AxEditor {
         };
         let result = (|| {
             let current = self.snapshot()?;
-            let Some(range) = recovery.inserted_range(&current) else {
+            let Some(range) = recovery.inserted_range(&current)? else {
                 return Ok(false);
             };
+            if range.is_empty() {
+                return Ok(true);
+            }
             let mut expected = current.clone();
             expected.document.drain(range.clone());
             expected.selection = range.start..range.start;
@@ -832,37 +843,47 @@ fn resolves_default_correction_languages_to_installed_mac_layouts() {
 
 #[cfg(test)]
 #[test]
-fn interrupted_insertion_offers_undo_for_either_verified_prefix_only() {
-    let state = |target, text: &str, caret| Snapshot {
+fn interrupted_insertion_undo_uses_the_recorded_prefix_after_a_click() {
+    let state = |target, text: &str, selection| Snapshot {
         target,
         document: text.encode_utf16().collect(),
-        selection: caret..caret,
+        selection,
     };
     let recovery = InterruptedInsertion {
         start: 5,
-        confirmed: state(1, "keep first tail", 10),
-        sent: state(1, "keep first second tail", 17),
+        confirmed: state(1, "keep first tail", 10..10),
+        sent: state(1, "keep first second tail", 17..17),
     };
-    for (current, end) in [(&recovery.confirmed, 10), (&recovery.sent, 17)] {
-        let range = recovery.inserted_range(current).unwrap();
-        assert_eq!(range, 5..end);
-        let mut restored = current.document.clone();
-        restored.drain(range);
-        assert_eq!(String::from_utf16(&restored).unwrap(), "keep  tail");
+    for (saved, end) in [(&recovery.confirmed, 10), (&recovery.sent, 17)] {
+        for selection in [0..0, end..end, (end + 3)..(end + 3), 1..4] {
+            let current = Snapshot {
+                selection,
+                ..saved.clone()
+            };
+            let range = recovery.inserted_range(&current).unwrap().unwrap();
+            assert_eq!(range, 5..end);
+            let mut restored = current.document.clone();
+            restored.drain(range);
+            assert_eq!(String::from_utf16(&restored).unwrap(), "keep  tail");
+        }
     }
-    assert!(
+    assert_eq!(
         recovery
-            .inserted_range(&state(2, "keep first tail", 10))
-            .is_none()
+            .inserted_range(&state(2, "keep first tail", 10..10))
+            .unwrap(),
+        None
     );
     assert!(
         recovery
-            .inserted_range(&state(1, "keep first tail!", 10))
-            .is_none()
+            .inserted_range(&state(1, "keep first tail!", 10..10))
+            .is_err()
     );
-    assert!(
-        recovery
-            .inserted_range(&state(1, "keep first tail", 9))
-            .is_none()
-    );
+
+    let no_edit = state(1, "keep  tail", 5..5);
+    let waiting = InterruptedInsertion {
+        start: 5,
+        confirmed: no_edit.clone(),
+        sent: recovery.confirmed,
+    };
+    assert_eq!(waiting.inserted_range(&no_edit).unwrap(), Some(5..5));
 }
