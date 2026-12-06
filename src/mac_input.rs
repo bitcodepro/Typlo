@@ -35,6 +35,7 @@ const QUIT_TAG: i64 = 0x5459_504c_5155_4954;
 const ESCAPE_KEY: u16 = 53;
 const MAX_BUFFERED_EVENTS: usize = 32;
 const EDIT_INPUT_BUDGET_MS: u64 = 350;
+const SHORTCUT_RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
 const EDIT_SUSPENDED: u8 = 4;
 const EDIT_STARTING: u8 = 5;
 static EDITING: AtomicU8 = AtomicU8::new(0);
@@ -274,17 +275,19 @@ impl Operation {
 struct PendingShortcut<T> {
     operation: Operation,
     revision: usize,
+    deadline: Instant,
     original: Option<Snapshot<T>>,
 }
 
 fn released_shortcut<T: Eq>(
     pending: &mut Option<PendingShortcut<T>>,
     revision: usize,
+    now: Instant,
     modifiers_released: bool,
     read_focus: impl FnOnce() -> io::Result<Snapshot<T>>,
-) -> Option<(Operation, usize)> {
+) -> Option<(Operation, usize, Instant)> {
     let shortcut = pending.as_ref()?;
-    if shortcut.revision != revision {
+    if shortcut.revision != revision || now >= shortcut.deadline {
         *pending = None;
         return None;
     }
@@ -297,7 +300,7 @@ fn released_shortcut<T: Eq>(
     {
         return None;
     }
-    Some((shortcut.operation, shortcut.revision))
+    Some((shortcut.operation, shortcut.revision, shortcut.deadline))
 }
 
 #[cfg(feature = "gui")]
@@ -419,7 +422,7 @@ struct Tap {
 
 enum Message {
     DismissUnfocusedHistory,
-    Command(Operation, usize),
+    Command(Operation, usize, Instant),
     Key(Input, i32, usize),
 }
 
@@ -499,13 +502,9 @@ unsafe extern "C" fn observe_mouse(proxy: Raw, kind: u32, event: Raw, context: *
             unsafe { CGEventTapPostEvent(proxy, pending.event.get()) };
         }
     }
-    let drawing = state.drawing.pointer(
-        kind,
-        modifiers,
-        point,
-        unsafe { CGEventGetIntegerValueField(event, 11) },
-        shortcut,
-    );
+    let drawing = state.drawing.pointer(kind, point, unsafe {
+        CGEventGetIntegerValueField(event, 11)
+    });
     if !button_down {
         return if drawing { NULL } else { event };
     }
@@ -604,6 +603,7 @@ unsafe extern "C" fn callback(proxy: Raw, kind: u32, event: Raw, context: *mut c
                 let _ = state.sender.try_send(Message::Command(
                     Operation::Command(Action::Switch),
                     revision,
+                    Instant::now() + SHORTCUT_RELEASE_TIMEOUT,
                 ));
             }
             state.pair = false;
@@ -655,7 +655,11 @@ unsafe extern "C" fn callback(proxy: Raw, kind: u32, event: Raw, context: *mut c
     if let Some(command) = command
         && state
             .sender
-            .try_send(Message::Command(command, revision))
+            .try_send(Message::Command(
+                command,
+                revision,
+                Instant::now() + SHORTCUT_RELEASE_TIMEOUT,
+            ))
             .is_ok()
     {
         *swallowed = true;
@@ -972,14 +976,15 @@ fn process(
         let receive_wait = if waiting_for_shortcut { 8 } else { wait };
         let message = receiver.recv_timeout(Duration::from_millis(receive_wait));
         let queued_shortcut = matches!(&message, Ok(Message::Command(..)));
-        if let Ok(Message::Command(operation, expected)) = &message {
+        if let Ok(Message::Command(operation, expected, deadline)) = &message {
             automatic = None;
             pending_shortcut = None;
-            if revision.load(Ordering::Acquire) == *expected {
+            if revision.load(Ordering::Acquire) == *expected && Instant::now() < *deadline {
                 if !operation.needs_original_field() {
                     pending_shortcut = Some(PendingShortcut {
                         operation: *operation,
                         revision: *expected,
+                        deadline: *deadline,
                         original: None,
                     });
                 } else {
@@ -990,6 +995,7 @@ fn process(
                         pending_shortcut = Some(PendingShortcut {
                             operation: *operation,
                             revision: *expected,
+                            deadline: *deadline,
                             original: Some(original),
                         });
                     }
@@ -1004,12 +1010,15 @@ fn process(
             let ready = released_shortcut(
                 &mut pending_shortcut,
                 expected,
+                Instant::now(),
                 paste_modifiers_released(),
                 || editor.snapshot(),
             );
             editor.guard = None;
             match ready {
-                Some((operation, expected)) => Ok(Message::Command(operation, expected)),
+                Some((operation, expected, deadline)) => {
+                    Ok(Message::Command(operation, expected, deadline))
+                }
                 None => Err(mpsc::RecvTimeoutError::Timeout),
             }
         } else {
@@ -1052,8 +1061,8 @@ fn process(
                     }
                 }
             }
-            Ok(Message::Command(command, expected)) => {
-                if revision.load(Ordering::Acquire) != expected {
+            Ok(Message::Command(command, expected, deadline)) => {
+                if revision.load(Ordering::Acquire) != expected || Instant::now() >= deadline {
                     continue;
                 }
                 if !matches!(
@@ -1734,6 +1743,8 @@ fn input_releases_on_escape_timeout_or_a_full_buffer() {
 #[cfg(test)]
 #[test]
 fn text_shortcut_waits_for_release_and_revalidates_the_complete_field() {
+    let now = Instant::now();
+    let deadline = now + SHORTCUT_RELEASE_TIMEOUT;
     let snapshot = Snapshot {
         target: 5,
         document: vec![65],
@@ -1745,17 +1756,20 @@ fn text_shortcut_waits_for_release_and_revalidates_the_complete_field() {
         let mut pending = Some(PendingShortcut {
             operation,
             revision: 17,
+            deadline,
             original: Some(snapshot.clone()),
         });
         for _ in 0..60 {
             assert!(
-                released_shortcut(&mut pending, 17, false, || panic!("modifiers are held"))
-                    .is_none()
+                released_shortcut(&mut pending, 17, now, false, || panic!(
+                    "modifiers are held"
+                ))
+                .is_none()
             );
         }
         assert!(matches!(
-            released_shortcut(&mut pending, 17, true, || Ok(snapshot.clone())),
-            Some((Operation::Command(ready), 17)) if ready == action
+            released_shortcut(&mut pending, 17, now, true, || Ok(snapshot.clone())),
+            Some((Operation::Command(ready), 17, _)) if ready == action
         ));
         assert!(pending.is_none());
     }
@@ -1776,20 +1790,47 @@ fn text_shortcut_waits_for_release_and_revalidates_the_complete_field() {
         let mut pending = Some(PendingShortcut {
             operation: Operation::Command(Action::Undo),
             revision: 17,
+            deadline,
             original: Some(snapshot.clone()),
         });
-        assert!(released_shortcut(&mut pending, 17, true, || Ok(changed)).is_none());
+        assert!(released_shortcut(&mut pending, 17, now, true, || Ok(changed)).is_none());
         assert!(pending.is_none());
     }
     let mut pending = Some(PendingShortcut {
         operation: Operation::Command(Action::Convert),
         revision: 17,
+        deadline,
         original: Some(snapshot),
     });
     assert!(
-        released_shortcut(&mut pending, 18, false, || panic!("the revision changed")).is_none()
+        released_shortcut(&mut pending, 18, now, false, || panic!(
+            "the revision changed"
+        ))
+        .is_none()
     );
     assert!(pending.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn screenshot_shortcut_drops_at_the_release_deadline() {
+    let now = Instant::now();
+    let deadline = now + SHORTCUT_RELEASE_TIMEOUT;
+    for released in [true, false] {
+        let mut pending = Some(PendingShortcut::<u8> {
+            operation: Operation::Command(Action::CaptureCopy),
+            revision: 17,
+            deadline,
+            original: None,
+        });
+        assert!(released_shortcut(&mut pending, 17, now, false, || unreachable!()).is_none());
+        assert!(pending.is_some());
+        assert!(
+            released_shortcut(&mut pending, 17, deadline, released, || unreachable!()).is_none()
+        );
+        assert!(pending.is_none());
+        assert!(released_shortcut(&mut pending, 17, deadline, true, || unreachable!()).is_none());
+    }
 }
 
 #[cfg(all(test, feature = "gui"))]

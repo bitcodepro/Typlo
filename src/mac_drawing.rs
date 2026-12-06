@@ -50,19 +50,8 @@ impl Default for Canvas {
 }
 
 impl Canvas {
-    fn event(
-        &mut self,
-        kind: u32,
-        modifiers: u32,
-        point: NSPoint,
-        wheel: i64,
-        shortcut: DrawingShortcut,
-    ) -> bool {
-        if kind == SCROLL
-            && wheel != 0
-            && (self.pressed.is_some()
-                || shortcut.button != DrawingButton::Off && shortcut.modifiers == modifiers)
-        {
+    fn event(&mut self, kind: u32, point: NSPoint, wheel: i64) -> bool {
+        if kind == SCROLL && wheel != 0 && self.pressed.is_some() {
             self.width = (self.width + wheel.signum() as f64).clamp(2., 32.);
             return true;
         }
@@ -303,17 +292,8 @@ impl Drawing {
             .start(pending.index, pending.origin);
     }
 
-    pub(super) fn pointer(
-        &self,
-        kind: u32,
-        modifiers: u32,
-        point: NSPoint,
-        wheel: i64,
-        shortcut: DrawingShortcut,
-    ) -> bool {
-        self.canvas
-            .borrow_mut()
-            .event(kind, modifiers, point, wheel, shortcut)
+    pub(super) fn pointer(&self, kind: u32, point: NSPoint, wheel: i64) -> bool {
+        self.canvas.borrow_mut().event(kind, point, wheel)
     }
 
     pub(super) fn clear(&self) {
@@ -346,7 +326,9 @@ fn draws_only_with_the_configured_gesture_and_wheel_applies_to_future_strokes() 
         .unwrap()
     };
 
+    assert!(!canvas.event(SCROLL, point, 1));
     let click = candidate();
+    assert!(!canvas.event(SCROLL, point, 1));
     assert!(click.released(2));
     assert!(!click.dragged(6, NSPoint::new(102., 200.)));
     assert!(canvas.strokes.is_empty());
@@ -354,10 +336,10 @@ fn draws_only_with_the_configured_gesture_and_wheel_applies_to_future_strokes() 
     let drag = candidate();
     assert!(drag.dragged(6, NSPoint::new(120., 200.)));
     canvas.start(drag.index, drag.origin);
-    assert!(canvas.event(6, 2, NSPoint::new(120., 200.), 0, shortcut));
-    assert!(canvas.event(22, 2, point, 1, shortcut));
-    assert!(canvas.event(2, 0, point, 0, shortcut));
-    assert!(!canvas.event(22, 0, point, 1, shortcut));
+    assert!(canvas.event(6, NSPoint::new(120., 200.), 0));
+    assert!(canvas.event(SCROLL, point, 1));
+    assert!(canvas.event(2, point, 0));
+    assert!(!canvas.event(SCROLL, point, 1));
     canvas.start(0, point);
     assert_eq!(canvas.strokes[0].width, 6.);
     assert_eq!(canvas.strokes[1].width, 7.);
