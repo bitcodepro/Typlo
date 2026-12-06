@@ -349,45 +349,53 @@ pub fn load_repaired(directory: &Path) -> io::Result<(Config, Vec<Repaired>)> {
 
 fn read_saved(directory: &Path) -> io::Result<Option<(Config, Vec<u8>)>> {
     let dictionary = crate::dictionary::Dictionary::new(directory);
-    loop {
+    let read_snapshot = || -> io::Result<Option<(Config, Vec<u8>, bool)>> {
         let stored = dictionary.read_settings()?;
-        let data = match stored.as_ref() {
-            Some(data) => std::borrow::Cow::Borrowed(data.as_slice()),
+        let from_database = stored.is_some();
+        let data = match stored {
+            Some(data) => data,
             None => match fs::read(directory.join("settings.json")) {
-                Ok(data) => std::borrow::Cow::Owned(data),
+                Ok(data) => data,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
                 Err(error) => return Err(error),
             },
         };
-        let settings: Config = serde_json::from_slice(&data).map_err(io::Error::other)?;
-        #[cfg(target_os = "macos")]
-        let mut settings = settings;
-        #[cfg(target_os = "macos")]
-        if settings.migrate_mac_screenshot_shortcut() {
-            // Preserve unrelated settings, including keys this version does not understand.
-            let mut document: serde_json::Value =
-                serde_json::from_slice(&data).map_err(io::Error::other)?;
-            let document = document.as_object_mut().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "Expected a settings object")
-            })?;
-            document.insert("mac_screenshot_shortcut_migrated".into(), true.into());
-            if let Some(hotkeys) = document
-                .get_mut("hotkeys")
-                .and_then(serde_json::Value::as_object_mut)
-            {
-                hotkeys.insert(
-                    "capture_copy".into(),
-                    settings.hotkeys.capture_copy.clone().into(),
-                );
-            }
-            let migrated = serde_json::to_vec(&document).map_err(io::Error::other)?;
-            if !dictionary.write_migrated_settings(stored.as_deref(), &migrated)? {
-                continue;
-            }
-            return Ok(Some((settings, migrated)));
+        let settings = serde_json::from_slice(&data).map_err(io::Error::other)?;
+        Ok(Some((settings, data, from_database)))
+    };
+    let snapshot = read_snapshot()?;
+    #[cfg(target_os = "macos")]
+    let mut snapshot = snapshot;
+    #[cfg(target_os = "macos")]
+    while let Some((settings, data, from_database)) = &mut snapshot {
+        if !settings.migrate_mac_screenshot_shortcut() {
+            break;
         }
-        return Ok(Some((settings, data.into_owned())));
+        // Preserve unrelated settings, including keys this version does not understand.
+        let mut document: serde_json::Value =
+            serde_json::from_slice(data).map_err(io::Error::other)?;
+        let document = document.as_object_mut().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "Expected a settings object")
+        })?;
+        document.insert("mac_screenshot_shortcut_migrated".into(), true.into());
+        if let Some(hotkeys) = document
+            .get_mut("hotkeys")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            hotkeys.insert(
+                "capture_copy".into(),
+                settings.hotkeys.capture_copy.clone().into(),
+            );
+        }
+        let migrated = serde_json::to_vec(&document).map_err(io::Error::other)?;
+        let previous = from_database.then_some(data.as_slice());
+        if dictionary.write_migrated_settings(previous, &migrated)? {
+            *data = migrated;
+            break;
+        }
+        snapshot = read_snapshot()?;
     }
+    Ok(snapshot.map(|(settings, data, _)| (settings, data)))
 }
 
 fn first_run() -> Config {
