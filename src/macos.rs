@@ -387,23 +387,51 @@ struct InterruptedInsertion<T> {
     sent: Snapshot<T>,
 }
 
-impl<T: Eq> InterruptedInsertion<T> {
-    fn inserted_range(&self, current: &Snapshot<T>) -> io::Result<Option<Range<usize>>> {
-        if current.target != self.confirmed.target {
-            return Ok(None);
-        }
-        // The recorded caret bounds the inserted prefix. The current selection
-        // may have moved when the user clicked back into the original field.
-        let recorded = [&self.confirmed, &self.sent]
+impl<T: Clone + Eq> InterruptedInsertion<T> {
+    fn inserted_range(&self, current: &Snapshot<T>) -> Option<Range<usize>> {
+        // The recorded caret bounds the inserted prefix even after the user
+        // clicks back into the original field.
+        [&self.confirmed, &self.sent]
             .into_iter()
-            .find(|recorded| current.document == recorded.document)
-            .ok_or_else(|| {
-                io::Error::other(crate::locale::text(
+            .find(|recorded| {
+                current.target == recorded.target && current.document == recorded.document
+            })
+            .map(|recorded| self.start..recorded.selection.start)
+    }
+
+    fn undo(
+        editor: &mut impl Editor<Target = T>,
+        session: &mut Session<T>,
+        pending: &mut Option<Self>,
+    ) -> io::Result<()> {
+        if let Some(recovery) = pending.as_ref() {
+            let current = editor.snapshot()?;
+            if current.target == recovery.confirmed.target {
+                if let Some(range) = recovery.inserted_range(&current) {
+                    if !range.is_empty() {
+                        let mut expected = current.clone();
+                        expected.document.drain(range.clone());
+                        expected.selection = range.start..range.start;
+                        editor.replace(&current, range, &[])?;
+                        if editor.snapshot()? != expected {
+                            return Err(io::Error::other("The editor did not confirm Undo"));
+                        }
+                    }
+                    *pending = None;
+                    return Ok(());
+                }
+
+                *pending = None;
+                if session.undo(editor)? {
+                    return Ok(());
+                }
+                return Err(io::Error::other(crate::locale::text(
                     "rust.snippet.undoChanged",
                     "The original text changed. Typlo could not safely undo the partial insertion.",
-                ))
-            })?;
-        Ok(Some(self.start..recorded.selection.start))
+                )));
+            }
+        }
+        session.undo(editor).map(|_| ())
     }
 }
 
@@ -486,29 +514,11 @@ impl AxEditor {
         }
     }
 
-    fn undo_interrupted_insertion(&mut self) -> io::Result<bool> {
-        let Some(recovery) = self.interrupted_insertion.take() else {
-            return Ok(false);
-        };
-        let result = (|| {
-            let current = self.snapshot()?;
-            let Some(range) = recovery.inserted_range(&current)? else {
-                return Ok(false);
-            };
-            if range.is_empty() {
-                return Ok(true);
-            }
-            let mut expected = current.clone();
-            expected.document.drain(range.clone());
-            expected.selection = range.start..range.start;
-            self.replace(&current, range, &[])?;
-            if self.snapshot()? != expected {
-                return Err(io::Error::other("The editor did not confirm Undo"));
-            }
-            Ok(true)
-        })();
-        if !matches!(result, Ok(true)) {
-            self.interrupted_insertion = Some(recovery);
+    fn undo(&mut self, session: &mut Session<Cf>) -> io::Result<()> {
+        let mut pending = self.interrupted_insertion.take();
+        let result = InterruptedInsertion::undo(self, session, &mut pending);
+        if self.interrupted_insertion.is_none() {
+            self.interrupted_insertion = pending;
         }
         result
     }
@@ -704,6 +714,15 @@ impl Editor for AxEditor {
                 })
             }
         })();
+        if result.is_ok()
+            && expected.document.get(range.clone()) != Some(replacement)
+            && self
+                .interrupted_insertion
+                .as_ref()
+                .is_some_and(|recovery| recovery.confirmed.target == expected.target)
+        {
+            self.interrupted_insertion = None;
+        }
         if result.is_err()
             && moved
             && self.snapshot().is_ok_and(|snapshot| {
@@ -860,7 +879,7 @@ fn interrupted_insertion_undo_uses_the_recorded_prefix_after_a_click() {
                 selection,
                 ..saved.clone()
             };
-            let range = recovery.inserted_range(&current).unwrap().unwrap();
+            let range = recovery.inserted_range(&current).unwrap();
             assert_eq!(range, 5..end);
             let mut restored = current.document.clone();
             restored.drain(range);
@@ -868,15 +887,13 @@ fn interrupted_insertion_undo_uses_the_recorded_prefix_after_a_click() {
         }
     }
     assert_eq!(
-        recovery
-            .inserted_range(&state(2, "keep first tail", 10..10))
-            .unwrap(),
+        recovery.inserted_range(&state(2, "keep first tail", 10..10)),
         None
     );
     assert!(
         recovery
             .inserted_range(&state(1, "keep first tail!", 10..10))
-            .is_err()
+            .is_none()
     );
 
     let no_edit = state(1, "keep  tail", 5..5);
@@ -885,5 +902,71 @@ fn interrupted_insertion_undo_uses_the_recorded_prefix_after_a_click() {
         confirmed: no_edit.clone(),
         sent: recovery.confirmed,
     };
-    assert_eq!(waiting.inserted_range(&no_edit).unwrap(), Some(5..5));
+    assert_eq!(waiting.inserted_range(&no_edit), Some(5..5));
+}
+
+#[cfg(test)]
+#[test]
+fn stale_snippet_recovery_yields_to_newer_undo_and_is_only_reported_once() {
+    struct TestEditor(Snapshot<u8>);
+
+    impl Editor for TestEditor {
+        type Target = u8;
+
+        fn snapshot(&mut self) -> io::Result<Snapshot<u8>> {
+            Ok(self.0.clone())
+        }
+
+        fn replace(
+            &mut self,
+            expected: &Snapshot<u8>,
+            range: Range<usize>,
+            replacement: &[u16],
+        ) -> io::Result<()> {
+            assert_eq!(&self.0, expected);
+            let caret = range.start + replacement.len();
+            self.0.document.splice(range, replacement.iter().copied());
+            self.0.selection = caret..caret;
+            Ok(())
+        }
+    }
+
+    let snap = |target, text: &str, selection| Snapshot {
+        target,
+        document: text.encode_utf16().collect(),
+        selection,
+    };
+    let recovery = || {
+        Some(InterruptedInsertion {
+            start: 5,
+            confirmed: snap(1, "keep first tail", 10..10),
+            sent: snap(1, "keep first second tail", 17..17),
+        })
+    };
+
+    let mut session = Session::default();
+    let mut editor = TestEditor(snap(1, "keep first tail", 5..10));
+    let mut pending = recovery();
+    let before = editor.0.document.clone();
+    session
+        .transform(&mut editor, |text, _| Some((text.to_uppercase(), None)))
+        .unwrap();
+    assert_ne!(editor.0.document, before);
+    InterruptedInsertion::undo(&mut editor, &mut session, &mut pending).unwrap();
+    assert!(pending.is_none());
+    assert_eq!(editor.0.document, before);
+    InterruptedInsertion::undo(&mut editor, &mut session, &mut pending).unwrap();
+    assert_eq!(editor.0.document, before);
+
+    let mut pending = recovery();
+    editor.0 = snap(2, "different field", 0..0);
+    InterruptedInsertion::undo(&mut editor, &mut session, &mut pending).unwrap();
+    assert!(pending.is_some());
+
+    editor.0 = snap(1, "keep first tail edited by hand", 10..10);
+    let modified = editor.0.clone();
+    assert!(InterruptedInsertion::undo(&mut editor, &mut session, &mut pending).is_err());
+    assert!(pending.is_none());
+    InterruptedInsertion::undo(&mut editor, &mut session, &mut pending).unwrap();
+    assert_eq!(editor.0, modified);
 }

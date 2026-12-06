@@ -1189,14 +1189,10 @@ fn process(
                     )
                     .map(|job| tools = job)
                 } else if matches!(command, Operation::Command(Action::Undo)) {
-                    match editor.undo_interrupted_insertion() {
-                        Ok(true) => Ok(()),
-                        Ok(false) => session.undo(&mut editor).map(|_| ()),
-                        Err(error) => {
-                            report_snippet_error(&profile, &error);
-                            Ok(())
-                        }
+                    if let Err(error) = editor.undo(&mut session) {
+                        report_snippet_error(&profile, &error);
                     }
+                    Ok(())
                 } else {
                     execute(&settings, &keyboard, &mut editor, &mut session, command)
                 };
