@@ -668,7 +668,7 @@ fn image_dimensions(bytes: &[u8]) -> io::Result<(u32, u32)> {
     Ok((width, height))
 }
 
-fn image(bytes: &[u8]) -> io::Result<image::RgbaImage> {
+pub(crate) fn image(bytes: &[u8]) -> io::Result<image::RgbaImage> {
     image_dimensions(bytes)?;
     Ok(image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()?

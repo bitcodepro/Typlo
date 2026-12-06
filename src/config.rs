@@ -34,6 +34,8 @@ pub struct Config {
     pub capture_editor_after_copy: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mac_screenshot_shortcut_migrated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mac_popup_shortcuts_migrated: bool,
     pub history_enabled: bool,
     pub history_move_to_top: bool,
     pub history_items: u32,
@@ -245,6 +247,7 @@ impl Default for Config {
             capture_shape: CaptureShape::Rectangle,
             capture_editor_after_copy: false,
             mac_screenshot_shortcut_migrated: cfg!(target_os = "macos"),
+            mac_popup_shortcuts_migrated: cfg!(target_os = "macos"),
             history_enabled: true,
             history_move_to_top: true,
             history_items: 500,
@@ -364,11 +367,60 @@ fn read_saved(directory: &Path) -> io::Result<Option<(Config, Vec<u8>)>> {
     let mut snapshot = snapshot;
     #[cfg(target_os = "macos")]
     while let Some((settings, data, from_database)) = &mut snapshot {
-        if settings.mac_screenshot_shortcut_migrated {
+        if settings.mac_screenshot_shortcut_migrated && settings.mac_popup_shortcuts_migrated {
             break;
         }
         let mut migrated_settings = settings.clone();
-        migrated_settings.migrate_mac_screenshot_shortcut();
+        if !settings.mac_screenshot_shortcut_migrated {
+            migrated_settings.migrate_mac_screenshot_shortcut();
+        }
+        if !settings.mac_popup_shortcuts_migrated {
+            migrated_settings.mac_popup_shortcuts_migrated = true;
+            if migrated_settings.drawing_shortcut.modifiers == 1
+                && migrated_settings.drawing_shortcut.button == crate::hotkeys::DrawingButton::Left
+            {
+                migrated_settings.drawing_shortcut = DrawingShortcut::default();
+            }
+            let defaults = Hotkeys::default();
+            let direct: Vec<_> = migrated_settings
+                .layout_hotkeys
+                .iter()
+                .filter_map(|item| crate::hotkeys::Chord::parse(&item.hotkey))
+                .collect();
+            use crate::hotkeys::Action;
+            let keys = &mut migrated_settings.hotkeys;
+            let claimed = |keys: &mut Hotkeys, action, default: &str| {
+                let Some(chord) = crate::hotkeys::Chord::parse(default) else {
+                    return true;
+                };
+                direct.contains(&chord) || keys.entries_mut().into_iter().any(|(other, value)| {
+                    other != action && crate::hotkeys::Chord::parse(value) == Some(chord)
+                        // The newly available defaults may need to yield to an existing shortcut.
+                        && !matches!(other, Action::SnippetMenu | Action::ClipboardImages | Action::ClearDrawing)
+                })
+            };
+            if keys.capture_edit == "Ctrl+Shift+["
+                && (keys.snippet_menu.is_empty() || keys.snippet_menu == defaults.snippet_menu)
+                && !claimed(keys, Action::CaptureEdit, &defaults.capture_edit)
+            {
+                keys.capture_edit = defaults.capture_edit.clone();
+            }
+            for (action, default) in [
+                (Action::ClipboardImages, defaults.clipboard_images),
+                (Action::SnippetMenu, defaults.snippet_menu),
+                (Action::ClearDrawing, defaults.clear_drawing),
+            ] {
+                let taken = claimed(keys, action, &default);
+                if let Some((_, binding)) = keys
+                    .entries_mut()
+                    .into_iter()
+                    .find(|(entry, _)| *entry == action)
+                    && (binding.is_empty() || *binding == default)
+                {
+                    *binding = if taken { String::new() } else { default };
+                }
+            }
+        }
         // Preserve unrelated settings, including keys this version does not understand.
         let mut document: serde_json::Value =
             serde_json::from_slice(data).map_err(io::Error::other)?;
@@ -376,14 +428,27 @@ fn read_saved(directory: &Path) -> io::Result<Option<(Config, Vec<u8>)>> {
             io::Error::new(io::ErrorKind::InvalidData, "Expected a settings object")
         })?;
         document.insert("mac_screenshot_shortcut_migrated".into(), true.into());
+        document.insert("mac_popup_shortcuts_migrated".into(), true.into());
+        document.insert(
+            "drawing_shortcut".into(),
+            serde_json::to_value(migrated_settings.drawing_shortcut).map_err(io::Error::other)?,
+        );
         if let Some(hotkeys) = document
             .get_mut("hotkeys")
             .and_then(serde_json::Value::as_object_mut)
         {
-            hotkeys.insert(
-                "capture_copy".into(),
-                migrated_settings.hotkeys.capture_copy.clone().into(),
-            );
+            for (name, value) in [
+                ("capture_copy", &migrated_settings.hotkeys.capture_copy),
+                ("capture_edit", &migrated_settings.hotkeys.capture_edit),
+                (
+                    "clipboard_images",
+                    &migrated_settings.hotkeys.clipboard_images,
+                ),
+                ("snippet_menu", &migrated_settings.hotkeys.snippet_menu),
+                ("clear_drawing", &migrated_settings.hotkeys.clear_drawing),
+            ] {
+                hotkeys.insert(name.into(), value.clone().into());
+            }
         }
         let migrated = serde_json::to_vec(&document).map_err(io::Error::other)?;
         let previous = from_database.then_some(data.as_slice());
@@ -695,6 +760,41 @@ fn has_duplicates(cycle: &[Language]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_popup_migration_preserves_custom_bindings_and_a_later_disabled_shortcut() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut document = serde_json::to_value(Config::default()).unwrap();
+        document
+            .as_object_mut()
+            .unwrap()
+            .remove("mac_popup_shortcuts_migrated");
+        document["drawing_shortcut"]["modifiers"] = 1.into();
+        document["hotkeys"]["snippet_menu"] = "".into();
+        document["hotkeys"]["clipboard_images"] = "".into();
+        document["hotkeys"]["capture_edit"] = "Ctrl+Shift+[".into();
+        document["hotkeys"]["undo"] = "Ctrl+Shift+]".into();
+        let db = crate::dictionary::Dictionary::new(profile.path());
+        db.write_settings(&serde_json::to_vec(&document).unwrap())
+            .unwrap();
+
+        let mut settings = load(profile.path()).unwrap();
+        assert_eq!(settings.drawing_shortcut.modifiers, 2);
+        assert_eq!(settings.hotkeys.capture_edit, "Ctrl+Alt+Shift+[");
+        assert_eq!(settings.hotkeys.snippet_menu, "Ctrl+Shift+[");
+        assert_eq!(settings.hotkeys.undo, "Ctrl+Shift+]");
+        assert!(settings.hotkeys.clipboard_images.is_empty());
+        settings.hotkeys.snippet_menu.clear();
+        save(profile.path(), &settings).unwrap();
+        assert!(
+            load(profile.path())
+                .unwrap()
+                .hotkeys
+                .snippet_menu
+                .is_empty()
+        );
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

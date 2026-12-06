@@ -32,7 +32,7 @@ pub struct DrawingShortcut {
 impl Default for DrawingShortcut {
     fn default() -> Self {
         Self {
-            modifiers: 1,
+            modifiers: if cfg!(target_os = "macos") { 2 } else { 1 },
             button: DrawingButton::Left,
         }
     }
@@ -46,7 +46,12 @@ impl DrawingShortcut {
     }
 
     pub fn modifier_label(modifiers: u32) -> String {
-        [(2, "Ctrl"), (1, "Alt"), (4, "Shift"), (8, "Win")]
+        let (alt, system) = if cfg!(target_os = "macos") {
+            ("Option", "Fn")
+        } else {
+            ("Alt", "Win")
+        };
+        [(2, "Ctrl"), (1, alt), (4, "Shift"), (8, system)]
             .into_iter()
             .filter_map(|(bit, name)| (modifiers & bit != 0).then_some(name))
             .collect::<Vec<_>>()
@@ -60,7 +65,7 @@ impl DrawingShortcut {
         Ok(())
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn matches(self, button: DrawingButton, modifiers: u32) -> bool {
         self.button != DrawingButton::Off && self.button == button && self.modifiers == modifiers
     }
@@ -96,6 +101,11 @@ pub enum Action {
 impl Action {
     pub fn available(self) -> bool {
         cfg!(windows)
+            || (cfg!(target_os = "macos")
+                && matches!(
+                    self,
+                    Self::SnippetMenu | Self::ClipboardImages | Self::ClearDrawing
+                ))
             || !matches!(
                 self,
                 Self::SnippetMenu | Self::ClearDrawing | Self::ClipboardImages
@@ -180,10 +190,17 @@ impl Default for Hotkeys {
             }
             .into(),
             capture_file: "Ctrl+Alt+Shift+F".into(),
-            capture_edit: "Ctrl+Shift+[".into(),
+            capture_edit: if cfg!(target_os = "macos") {
+                "Ctrl+Alt+Shift+["
+            } else {
+                "Ctrl+Shift+["
+            }
+            .into(),
             history: "Ctrl+Shift+V".into(),
             clipboard_images: if cfg!(windows) {
                 "Ctrl+Shift+\"".into()
+            } else if cfg!(target_os = "macos") {
+                "Ctrl+Shift+]".into()
             } else {
                 String::new()
             },
@@ -194,10 +211,12 @@ impl Default for Hotkeys {
             tools: "Ctrl+Alt+Shift+D".into(),
             snippet_menu: if cfg!(windows) {
                 "Ctrl+Alt+Shift+S".into()
+            } else if cfg!(target_os = "macos") {
+                "Ctrl+Shift+[".into()
             } else {
                 String::new()
             },
-            clear_drawing: if cfg!(windows) {
+            clear_drawing: if cfg!(any(windows, target_os = "macos")) {
                 "Ctrl+Alt+Shift+X".into()
             } else {
                 String::new()
@@ -431,10 +450,35 @@ mod tests {
     }
 
     #[test]
+    fn platform_popup_bindings_do_not_conflict_with_the_screenshot_editor() {
+        let keys = Hotkeys::default();
+        assert!(keys.bindings().is_ok());
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(keys.snippet_menu, "Ctrl+Shift+[");
+            assert_eq!(keys.clipboard_images, "Ctrl+Shift+]");
+            assert_eq!(keys.capture_edit, "Ctrl+Alt+Shift+[");
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(keys.snippet_menu, "Ctrl+Alt+Shift+S");
+            assert_eq!(keys.clipboard_images, "Ctrl+Shift+\"");
+            assert_eq!(keys.capture_edit, "Ctrl+Shift+[");
+        }
+    }
+
+    #[test]
     fn drawing_shortcut_requires_a_modifier_and_an_exact_match() {
         let drawing = DrawingShortcut::default();
         assert!(drawing.validate().is_ok());
-        assert_eq!(DrawingShortcut::modifier_label(drawing.modifiers), "Alt");
+        assert_eq!(
+            DrawingShortcut::modifier_label(drawing.modifiers),
+            if cfg!(target_os = "macos") {
+                "Ctrl"
+            } else {
+                "Alt"
+            }
+        );
         let invalid = DrawingShortcut {
             modifiers: 0,
             ..drawing

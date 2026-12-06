@@ -1,8 +1,9 @@
+use super::drawing::{self, CanceledClicks, Drawing, PendingClick, PendingGesture};
 use super::{AxEditor, Cf, Keyboard, NULL, Raw, unsupported};
 use crate::{
     config,
     edit::{Editor, Session, Snapshot},
-    hotkeys::{Action, Chord},
+    hotkeys::{Action, Chord, DrawingButton, DrawingShortcut},
     layout::{self, Language},
     lexicon::Decision,
     snippets::Snippets,
@@ -29,10 +30,12 @@ const MODIFIER_FLAGS: u64 = 0x001e_0000 | FUNCTION_FLAG;
 const PAIR: u64 = 0x0006_0000;
 const EVENT_TAG: u32 = 42;
 const RELEASE_TAG: i64 = 0x5459_504c_4f45_4449;
+const REPLACEMENT_TAG: i64 = 0x5459_504c_5445_5854;
 const QUIT_TAG: i64 = 0x5459_504c_5155_4954;
 const ESCAPE_KEY: u16 = 53;
 const MAX_BUFFERED_EVENTS: usize = 32;
 const EDIT_INPUT_BUDGET_MS: u64 = 350;
+const SHORTCUT_RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
 const EDIT_SUSPENDED: u8 = 4;
 const EDIT_STARTING: u8 = 5;
 static EDITING: AtomicU8 = AtomicU8::new(0);
@@ -100,6 +103,7 @@ unsafe extern "C" {
     fn CGEventTapEnable(tap: Raw, enable: bool);
     fn CGEventTapIsEnabled(tap: Raw) -> bool;
     fn CGEventGetFlags(event: Raw) -> u64;
+    fn CGEventGetLocation(event: Raw) -> objc2_foundation::NSPoint;
     fn CGEventGetIntegerValueField(event: Raw, field: u32) -> i64;
     fn CGEventSourceFlagsState(state: i32) -> u64;
     fn CGEventCreateCopy(event: Raw) -> Raw;
@@ -110,6 +114,7 @@ unsafe extern "C" {
     fn CGEventPostToPid(pid: i32, event: Raw);
     fn CGPreflightPostEventAccess() -> bool;
     fn CGEventTapPostEvent(proxy: Raw, event: Raw);
+    fn CGEventKeyboardSetUnicodeString(event: Raw, length: usize, data: *const u16);
     fn CGEventKeyboardGetUnicodeString(
         event: Raw,
         capacity: usize,
@@ -118,7 +123,97 @@ unsafe extern "C" {
     );
 }
 
-#[cfg(feature = "gui")]
+// Quartz keyboard events carry at most 20 UTF-16 units. Keep scalar
+// boundaries intact and pass line breaks as Unicode, never a Return key.
+fn replacement_chunks(text: &[u16]) -> io::Result<Vec<&[u16]>> {
+    const MAX_UNITS: usize = 20;
+    let replacement = String::from_utf16(text).map_err(io::Error::other)?;
+    if replacement
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
+    {
+        return Err(unsupported());
+    }
+    if text.is_empty() {
+        return Ok(vec![text]);
+    }
+    let mut chunks = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut end = rest.len().min(MAX_UNITS);
+        if (0xd800..=0xdbff).contains(&rest[end - 1]) {
+            end -= 1;
+        }
+        let (chunk, remaining) = rest.split_at(end);
+        chunks.push(chunk);
+        rest = remaining;
+    }
+    Ok(chunks)
+}
+
+pub(super) struct Replacement<'a> {
+    pub(super) text: &'a [u16],
+    events: [Cf; 2],
+}
+
+pub(super) fn replacement_events(text: &[u16]) -> io::Result<Vec<Replacement<'_>>> {
+    const SPACE: u16 = 49;
+    const BACKSPACE: u16 = 51;
+    if !unsafe { CGPreflightPostEventAccess() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Allow Typlo to send keystrokes in macOS Accessibility settings",
+        ));
+    }
+    replacement_chunks(text)?
+        .into_iter()
+        .map(|text| {
+            let key = if text.is_empty() { BACKSPACE } else { SPACE };
+            let down = Cf::take(unsafe { CGEventCreateKeyboardEvent(NULL, key, true) })?;
+            let up = Cf::take(unsafe { CGEventCreateKeyboardEvent(NULL, key, false) })?;
+            for event in [&down, &up] {
+                unsafe {
+                    CGEventSetFlags(event.get(), 0);
+                    CGEventSetIntegerValueField(event.get(), EVENT_TAG, REPLACEMENT_TAG);
+                    if !text.is_empty() {
+                        CGEventKeyboardSetUnicodeString(event.get(), text.len(), text.as_ptr());
+                    }
+                }
+            }
+            Ok(Replacement {
+                text,
+                events: [down, up],
+            })
+        })
+        .collect()
+}
+
+impl Replacement<'_> {
+    pub(super) fn post(&self, pid: i32) {
+        for event in &self.events {
+            unsafe { CGEventPostToPid(pid, event.get()) };
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn replacement_chunks_keep_multiline_text_and_surrogate_pairs() {
+    let text: Vec<_> = "0123456789012345678🙂\nsecond line\tmore"
+        .encode_utf16()
+        .collect();
+    let chunks = replacement_chunks(&text).unwrap();
+    assert_eq!(chunks[0].len(), 19);
+    assert!(
+        chunks
+            .iter()
+            .all(|chunk| chunk.len() <= 20 && String::from_utf16(chunk).is_ok())
+    );
+    assert_eq!(chunks.concat(), text);
+    assert!(replacement_chunks(&[0xd800]).is_err());
+    assert_eq!(replacement_chunks(&[]).unwrap(), [&[] as &[u16]]);
+}
+
 pub(super) fn paste_modifiers_released() -> bool {
     (unsafe { CGEventSourceFlagsState(0) }) & MODIFIER_FLAGS == 0
 }
@@ -167,17 +262,90 @@ enum Operation {
     To(Language),
 }
 
+impl Operation {
+    fn needs_original_field(self) -> bool {
+        matches!(
+            self,
+            Self::Command(
+                Action::Convert
+                    | Action::Undo
+                    | Action::Case
+                    | Action::Transliterate
+                    | Action::English
+                    | Action::Russian
+                    | Action::Ukrainian
+                    | Action::SnippetMenu
+            ) | Self::To(_)
+        )
+    }
+}
+
+struct PendingShortcut<T> {
+    operation: Operation,
+    revision: usize,
+    deadline: Instant,
+    original: Option<Snapshot<T>>,
+}
+
+fn released_shortcut<T: Eq>(
+    pending: &mut Option<PendingShortcut<T>>,
+    revision: usize,
+    now: Instant,
+    modifiers_released: bool,
+    read_focus: impl FnOnce() -> io::Result<Snapshot<T>>,
+) -> Option<(Operation, usize, Instant)> {
+    let shortcut = pending.as_ref()?;
+    if shortcut.revision != revision || now >= shortcut.deadline {
+        *pending = None;
+        return None;
+    }
+    if !modifiers_released {
+        return None;
+    }
+    let shortcut = pending.take()?;
+    if let Some(original) = shortcut.original
+        && !read_focus().is_ok_and(|current| current == original)
+    {
+        return None;
+    }
+    Some((shortcut.operation, shortcut.revision, shortcut.deadline))
+}
+
+#[cfg(feature = "gui")]
+fn snippet_outcome(result: io::Result<bool>) -> io::Result<()> {
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(snippet_origin_changed()),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Err(io::Error::other(
+            crate::locale::text("rust.edit.changed", "Input or target changed"),
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(feature = "gui")]
+fn snippet_origin_changed() -> io::Error {
+    io::Error::other(crate::locale::text(
+        "rust.snippet.originChanged",
+        "Snippet was not inserted because the original field, text, or selection changed.",
+    ))
+}
+
 #[derive(Default)]
 struct Bindings {
     keys: HashMap<(u16, u64), Operation>,
     modifier_cycle: bool,
+    drawing: DrawingShortcut,
 }
 
 impl Bindings {
     fn new(settings: &config::Config) -> io::Result<Self> {
         let commands = settings.hotkeys.bindings()?;
         let direct = settings.direct_bindings(&commands)?;
-        let mut output = Self::default();
+        let mut output = Self {
+            drawing: settings.drawing_shortcut,
+            ..Self::default()
+        };
         for (action, chord) in commands {
             if action == Action::Switch && chord.key == 0 {
                 output.modifier_cycle = true;
@@ -255,6 +423,9 @@ struct Tap {
     other_key: bool,
     port: Raw,
     mouse_port: Raw,
+    drawing: Drawing,
+    pending_mouse: Option<PendingClick>,
+    canceled_mouse: CanceledClicks,
     buffered: Vec<Cf>,
 }
 
@@ -266,7 +437,7 @@ enum Message {
         generation: u32,
         version: isize,
     },
-    Command(Operation, usize),
+    Command(Operation, usize, Instant),
     Key(Input, i32, usize),
 }
 
@@ -302,13 +473,74 @@ fn replay(state: &mut Tap, proxy: Raw) {
     let _ = EDITING.compare_exchange(3, 0, Ordering::AcqRel, Ordering::Acquire);
 }
 
-unsafe extern "C" fn observe_mouse(_: Raw, kind: u32, event: Raw, context: *mut c_void) -> Raw {
-    // Listening without intercepting keeps clicks independent of Typlo's responsiveness.
+unsafe extern "C" fn observe_mouse(proxy: Raw, kind: u32, event: Raw, context: *mut c_void) -> Raw {
+    // Leave ordinary clicks intact unless the drawing button is dragged. Rendering runs on the AppKit timer.
     let state = unsafe { &mut *context.cast::<Tap>() };
+    let screen_revision = state.drawing.screen_revision();
+    state
+        .canceled_mouse
+        .discard_stale(&mut state.pending_mouse, screen_revision);
     if kind >= u32::MAX - 1 {
+        state.drawing.released();
         unsafe { CGEventTapEnable(state.mouse_port, true) };
+        if let Some(pending) = state.pending_mouse.take() {
+            unsafe { CGEventTapPostEvent(proxy, pending.event.get()) };
+        }
         return event;
     }
+    let button = unsafe { CGEventGetIntegerValueField(event, 3) };
+    if state.canceled_mouse.discard_event(kind, button) {
+        return NULL;
+    }
+    let shortcut = state.bindings.try_read().map_or(
+        DrawingShortcut {
+            button: DrawingButton::Off,
+            ..DrawingShortcut::default()
+        },
+        |bindings| bindings.drawing,
+    );
+    let flags = unsafe { CGEventGetFlags(event) };
+    let modifiers = [
+        (0x80000, 1),
+        (0x40000, 2),
+        (0x20000, 4),
+        (FUNCTION_FLAG, 8),
+        (0x100000, 16),
+    ]
+    .into_iter()
+    .fold(0, |modifiers, (flag, bit)| {
+        modifiers | if flags & flag != 0 { bit } else { 0 }
+    });
+    let point = unsafe { CGEventGetLocation(event) };
+    let button_down = matches!(kind, 1 | 3 | 25);
+    if let Some(pending) = &state.pending_mouse {
+        match pending.on_event(kind, point) {
+            PendingGesture::Draw => state
+                .drawing
+                .start(state.pending_mouse.take().expect("pending drawing click")),
+            PendingGesture::AwaitDrag => return NULL,
+            PendingGesture::Replay => {
+                let pending = state.pending_mouse.take().expect("pending drawing click");
+                unsafe { CGEventTapPostEvent(proxy, pending.event.get()) };
+            }
+            PendingGesture::Ignore => {}
+        }
+    }
+    let drawing = state.drawing.pointer(kind, point, unsafe {
+        CGEventGetIntegerValueField(event, 11)
+    });
+    if !button_down {
+        return if drawing { NULL } else { event };
+    }
+    state.pending_mouse = PendingClick::start(
+        kind,
+        button,
+        modifiers,
+        point,
+        screen_revision,
+        shortcut,
+        || Cf::take(unsafe { CGEventCreateCopy(event) }).ok(),
+    );
     state.other_key |= unsafe { CGEventGetFlags(event) } & MODIFIER_FLAGS != 0;
     let revision = state
         .revision
@@ -317,7 +549,11 @@ unsafe extern "C" fn observe_mouse(_: Raw, kind: u32, event: Raw, context: *mut 
     let _ = state
         .sender
         .try_send(Message::Key(Input::Reset, 0, revision));
-    event
+    if drawing || state.pending_mouse.is_some() {
+        NULL
+    } else {
+        event
+    }
 }
 
 unsafe extern "C" fn callback(proxy: Raw, kind: u32, event: Raw, context: *mut c_void) -> Raw {
@@ -334,6 +570,9 @@ unsafe extern "C" fn callback(proxy: Raw, kind: u32, event: Raw, context: *mut c
         return event;
     }
     let keyboard = matches!(kind, KEY_DOWN | KEY_UP | FLAGS);
+    if keyboard && unsafe { CGEventGetIntegerValueField(event, EVENT_TAG) } == REPLACEMENT_TAG {
+        return event;
+    }
     if keyboard && unsafe { CGEventGetIntegerValueField(event, EVENT_TAG) } == QUIT_TAG {
         super::tray::request_stop();
         return NULL;
@@ -389,6 +628,7 @@ unsafe extern "C" fn callback(proxy: Raw, kind: u32, event: Raw, context: *mut c
                 let _ = state.sender.try_send(Message::Command(
                     Operation::Command(Action::Switch),
                     revision,
+                    Instant::now() + SHORTCUT_RELEASE_TIMEOUT,
                 ));
             }
             state.pair = false;
@@ -432,10 +672,19 @@ unsafe extern "C" fn callback(proxy: Raw, kind: u32, event: Raw, context: *mut c
             })
             .copied()
     });
+    if matches!(command, Some(Operation::Command(Action::ClearDrawing))) {
+        state.drawing.clear();
+        *swallowed = true;
+        return NULL;
+    }
     if let Some(command) = command
         && state
             .sender
-            .try_send(Message::Command(command, revision))
+            .try_send(Message::Command(
+                command,
+                revision,
+                Instant::now() + SHORTCUT_RELEASE_TIMEOUT,
+            ))
             .is_ok()
     {
         *swallowed = true;
@@ -463,6 +712,8 @@ pub(super) fn run(
         let _ = tray_sender.try_send(Message::OpenHistory(super::history_origin()));
     })?;
     let history_sender = sender.clone();
+    let main = objc2::MainThreadMarker::new()
+        .ok_or_else(|| io::Error::other("Typlo requires the macOS main thread"))?;
     let mut context = Tap {
         bindings: Arc::clone(&bindings),
         revision: Arc::clone(&revision),
@@ -472,6 +723,9 @@ pub(super) fn run(
         other_key: false,
         port: NULL,
         mouse_port: NULL,
+        drawing: Drawing::new(main),
+        pending_mouse: None,
+        canceled_mouse: CanceledClicks::default(),
         buffered: Vec::new(),
     };
     let events = [KEY_DOWN, KEY_UP, FLAGS]
@@ -488,13 +742,12 @@ pub(super) fn run(
     })?;
     context.port = port.get();
     let source = Cf::take(unsafe { CFMachPortCreateRunLoopSource(NULL, port.get(), 0) })?;
-    let mouse_events = (1u64 << 1) | (1u64 << 3) | (1u64 << 25);
     let mouse = Cf::take(unsafe {
         CGEventTapCreate(
             1,
             0,
-            1,
-            mouse_events,
+            0,
+            drawing::EVENT_MASK,
             observe_mouse,
             (&mut context as *mut Tap).cast(),
         )
@@ -664,12 +917,21 @@ fn process(
     let mut session = Session::default();
     let mut spelling: Option<SpellingJob> = None;
     let mut tools: Option<ToolJob> = None;
+    #[cfg(feature = "gui")]
+    let mut images: Option<std::process::Child> = None;
+    #[cfg(feature = "gui")]
+    let mut snippet_picker: Option<(
+        Snapshot<Cf>,
+        crate::jobs::Task<Option<crate::snippets::Template>>,
+    )> = None;
     let mut capture: Option<std::process::Child> = None;
     let mut last_automatic = None;
     let mut foreground = String::new();
     let mut recent = RecentInput::default();
     let mut last_input = 0usize;
     let mut automatic = None;
+    let mut pending_shortcut = None;
+    let mut pending_history_opening = None;
     let groups = || {
         Keyboard::load().map(|keyboard| {
             keyboard
@@ -697,17 +959,114 @@ fn process(
                 }
             }
         }
+        #[cfg(feature = "gui")]
+        if images
+            .as_mut()
+            .is_some_and(|child| !matches!(child.try_wait(), Ok(None)))
+        {
+            images = None;
+        }
+        #[cfg(feature = "gui")]
+        if paste_modifiers_released()
+            && let Some(result) = snippet_picker.as_ref().and_then(|(_, task)| task.poll())
+        {
+            let (snapshot, _) = snippet_picker.take().expect("snippet menu has an origin");
+            editor.guard = Some((Arc::clone(&revision), revision.load(Ordering::Acquire)));
+            if let Err(error) = result.and_then(|template| {
+                if let Some(template) = template {
+                    return snippet_outcome(session.insert_snippet(
+                        &mut editor,
+                        snapshot,
+                        &template.with_lf(),
+                    ));
+                }
+                Ok(())
+            }) {
+                report_snippet_error(&profile, &error);
+            }
+            editor.lease = None;
+            editor.guard = None;
+        }
         if shutdown.requested() {
             return post_control(QUIT_TAG);
         }
-        let wait = if spelling.is_some() || automatic.is_some() || tools.is_some() {
+        #[cfg(feature = "gui")]
+        let snippet_picker_open = snippet_picker.is_some();
+        #[cfg(not(feature = "gui"))]
+        let snippet_picker_open = false;
+        let wait = if spelling.is_some()
+            || automatic.is_some()
+            || tools.is_some()
+            || snippet_picker_open
+        {
             20
         } else {
             200
         };
-        let wait = Duration::from_millis(wait);
+        let waiting_for_shortcut = pending_shortcut.is_some();
+        let wait = Duration::from_millis(if waiting_for_shortcut { 8 } else { wait });
         let receive_wait = history.poll_interval().map_or(wait, |poll| wait.min(poll));
-        match receiver.recv_timeout(receive_wait) {
+        let message = receiver.recv_timeout(receive_wait);
+        let queued_shortcut = matches!(&message, Ok(Message::Command(..)));
+        if let Ok(Message::Command(operation, expected, deadline)) = &message {
+            automatic = None;
+            pending_shortcut = None;
+            pending_history_opening = None;
+            if revision.load(Ordering::Acquire) == *expected && Instant::now() < *deadline {
+                if matches!(operation, Operation::Command(Action::History)) {
+                    pending_history_opening =
+                        Some(history.capture(&editor, super::history_origin()));
+                }
+                if !operation.needs_original_field() {
+                    pending_shortcut = Some(PendingShortcut {
+                        operation: *operation,
+                        revision: *expected,
+                        deadline: *deadline,
+                        original: None,
+                    });
+                } else {
+                    editor.guard = Some((Arc::clone(&revision), *expected));
+                    let original = editor.snapshot();
+                    editor.guard = None;
+                    if let Ok(original) = original {
+                        pending_shortcut = Some(PendingShortcut {
+                            operation: *operation,
+                            revision: *expected,
+                            deadline: *deadline,
+                            original: Some(original),
+                        });
+                    }
+                }
+            }
+        }
+        let shortcut_poll = queued_shortcut
+            || (waiting_for_shortcut && matches!(&message, Err(mpsc::RecvTimeoutError::Timeout)));
+        let message = if shortcut_poll {
+            let expected = revision.load(Ordering::Acquire);
+            editor.guard = Some((Arc::clone(&revision), expected));
+            let ready = released_shortcut(
+                &mut pending_shortcut,
+                expected,
+                Instant::now(),
+                paste_modifiers_released(),
+                || editor.snapshot(),
+            );
+            editor.guard = None;
+            match ready {
+                Some((operation, expected, deadline)) => {
+                    Ok(Message::Command(operation, expected, deadline))
+                }
+                None => {
+                    if pending_shortcut.is_none() {
+                        pending_history_opening = None;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                }
+            }
+        } else {
+            message
+        };
+        match message {
             Ok(Message::DismissUnfocusedHistory) => {
                 let foreground = super::history_origin().map(|[_, pid]| pid);
                 if let Err(error) = history.dismiss(foreground) {
@@ -757,20 +1116,8 @@ fn process(
                     }
                 }
             }
-            Ok(Message::Command(command, expected)) => {
-                automatic = None;
-                let history_opening = matches!(command, Operation::Command(Action::History))
-                    .then(|| history.capture(&editor, super::history_origin()));
-                let deadline = Instant::now() + Duration::from_millis(300);
-                while unsafe { CGEventSourceFlagsState(0) } & MODIFIER_FLAGS != 0
-                    && Instant::now() < deadline
-                    && revision.load(Ordering::Acquire) == expected
-                {
-                    std::thread::sleep(Duration::from_millis(6));
-                }
-                if unsafe { CGEventSourceFlagsState(0) } & MODIFIER_FLAGS != 0
-                    || revision.load(Ordering::Acquire) != expected
-                {
+            Ok(Message::Command(command, expected, deadline)) => {
+                if revision.load(Ordering::Acquire) != expected || Instant::now() >= deadline {
                     continue;
                 }
                 if !matches!(
@@ -794,9 +1141,50 @@ fn process(
                     }
                     continue;
                 }
-                if let Some(opening) = history_opening {
+                if let Some(opening) = pending_history_opening.take() {
                     if let Err(error) = history.show(&profile, opening, request_paste.clone()) {
                         crate::runtime_error!("Typlo clipboard: {error}");
+                    }
+                    continue;
+                }
+                #[cfg(feature = "gui")]
+                if matches!(command, Operation::Command(Action::ClipboardImages)) {
+                    if images.is_none() {
+                        match crate::jobs::gui().and_then(|path| {
+                            std::process::Command::new(path)
+                                .arg("--clipboard-images")
+                                .arg(&profile)
+                                .spawn()
+                        }) {
+                            Ok(child) => images = Some(child),
+                            Err(error) => crate::runtime_error!("Typlo clipboard images: {error}"),
+                        }
+                    }
+                    continue;
+                }
+                #[cfg(feature = "gui")]
+                if matches!(command, Operation::Command(Action::SnippetMenu)) {
+                    if snippet_picker.is_none() {
+                        editor.guard = Some((Arc::clone(&revision), expected));
+                        match editor.snapshot().and_then(|snapshot| {
+                            let pid = editor.pid()? as usize;
+                            let profile = profile.clone();
+                            let task = crate::jobs::Task::start(move |canceled| {
+                                crate::jobs::exchange(
+                                    &crate::jobs::gui()?,
+                                    "--snippet-menu",
+                                    &profile,
+                                    &pid,
+                                    None,
+                                    canceled,
+                                )
+                            })?;
+                            Ok((snapshot, task))
+                        }) {
+                            Ok(picker) => snippet_picker = Some(picker),
+                            Err(error) => crate::runtime_error!("Typlo snippet menu: {error}"),
+                        }
+                        editor.guard = None;
                     }
                     continue;
                 }
@@ -859,6 +1247,11 @@ fn process(
                         last_automatic,
                     )
                     .map(|job| tools = job)
+                } else if matches!(command, Operation::Command(Action::Undo)) {
+                    if let Err(error) = editor.undo(&mut session) {
+                        report_snippet_error(&profile, &error);
+                    }
+                    Ok(())
                 } else {
                     execute(&settings, &keyboard, &mut editor, &mut session, command)
                 };
@@ -875,7 +1268,10 @@ fn process(
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             Err(mpsc::RecvTimeoutError::Timeout)
-                if receive_wait == wait && !settings.applications.is_empty() =>
+                if !queued_shortcut
+                    && !waiting_for_shortcut
+                    && receive_wait == wait
+                    && !settings.applications.is_empty() =>
             {
                 editor.guard = None;
                 if let Ok(process) = editor.process()
@@ -1272,6 +1668,20 @@ impl SpellingJob {
     }
 }
 
+fn report_snippet_error(profile: &Path, error: &io::Error) {
+    crate::runtime_error!("Typlo snippet: {error}");
+    #[cfg(not(feature = "gui"))]
+    let _ = profile;
+    #[cfg(feature = "gui")]
+    if let Ok(gui) = crate::jobs::gui() {
+        let _ = std::process::Command::new(gui)
+            .arg("--snippet-error")
+            .arg(profile)
+            .arg(error.to_string())
+            .spawn();
+    }
+}
+
 fn execute(
     settings: &config::Config,
     keyboard: &Keyboard,
@@ -1302,10 +1712,6 @@ fn execute(
     }
     let language = match command {
         Operation::Command(Action::Convert) => session.convert(editor, &groups, active)?,
-        Operation::Command(Action::Undo) => {
-            session.undo(editor)?;
-            None
-        }
         Operation::Command(Action::Case) => session.transform(editor, |text, _| {
             Some((crate::text_tools::cycle_case(text), None))
         })?,
@@ -1401,4 +1807,123 @@ fn input_releases_on_escape_timeout_or_a_full_buffer() {
         0,
         deadline
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn text_shortcut_waits_for_release_and_revalidates_the_complete_field() {
+    let now = Instant::now();
+    let deadline = now + SHORTCUT_RELEASE_TIMEOUT;
+    let snapshot = Snapshot {
+        target: 5,
+        document: vec![65],
+        selection: 0..1,
+    };
+    for action in [Action::Convert, Action::Undo] {
+        let operation = Operation::Command(action);
+        assert!(operation.needs_original_field());
+        let mut pending = Some(PendingShortcut {
+            operation,
+            revision: 17,
+            deadline,
+            original: Some(snapshot.clone()),
+        });
+        for _ in 0..60 {
+            assert!(
+                released_shortcut(&mut pending, 17, now, false, || panic!(
+                    "modifiers are held"
+                ))
+                .is_none()
+            );
+        }
+        assert!(matches!(
+            released_shortcut(&mut pending, 17, now, true, || Ok(snapshot.clone())),
+            Some((Operation::Command(ready), 17, _)) if ready == action
+        ));
+        assert!(pending.is_none());
+    }
+    for changed in [
+        Snapshot {
+            target: 6,
+            ..snapshot.clone()
+        },
+        Snapshot {
+            document: vec![66],
+            ..snapshot.clone()
+        },
+        Snapshot {
+            selection: 1..1,
+            ..snapshot.clone()
+        },
+    ] {
+        let mut pending = Some(PendingShortcut {
+            operation: Operation::Command(Action::Undo),
+            revision: 17,
+            deadline,
+            original: Some(snapshot.clone()),
+        });
+        assert!(released_shortcut(&mut pending, 17, now, true, || Ok(changed)).is_none());
+        assert!(pending.is_none());
+    }
+    let mut pending = Some(PendingShortcut {
+        operation: Operation::Command(Action::Convert),
+        revision: 17,
+        deadline,
+        original: Some(snapshot),
+    });
+    assert!(
+        released_shortcut(&mut pending, 18, now, false, || panic!(
+            "the revision changed"
+        ))
+        .is_none()
+    );
+    assert!(pending.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn screenshot_shortcut_drops_at_the_release_deadline() {
+    let now = Instant::now();
+    let deadline = now + SHORTCUT_RELEASE_TIMEOUT;
+    for released in [true, false] {
+        let mut pending = Some(PendingShortcut::<u8> {
+            operation: Operation::Command(Action::CaptureCopy),
+            revision: 17,
+            deadline,
+            original: None,
+        });
+        assert!(released_shortcut(&mut pending, 17, now, false, || unreachable!()).is_none());
+        assert!(pending.is_some());
+        assert!(
+            released_shortcut(&mut pending, 17, deadline, released, || unreachable!()).is_none()
+        );
+        assert!(pending.is_none());
+        assert!(released_shortcut(&mut pending, 17, deadline, true, || unreachable!()).is_none());
+    }
+}
+
+#[cfg(all(test, feature = "gui"))]
+#[test]
+fn snippet_picker_maps_stale_selection_and_interruptions_to_a_visible_error() {
+    assert!(snippet_outcome(Ok(true)).is_ok());
+    let notice = snippet_origin_changed().to_string();
+    assert_eq!(snippet_outcome(Ok(false)).unwrap_err().to_string(), notice);
+    assert_eq!(
+        snippet_outcome(Err(io::ErrorKind::Interrupted.into()))
+            .unwrap_err()
+            .to_string(),
+        crate::locale::text("rust.edit.changed", "Input or target changed")
+    );
+    assert_eq!(
+        snippet_outcome(Err(io::ErrorKind::Unsupported.into()))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Unsupported
+    );
+    assert_eq!(
+        snippet_outcome(Err(io::Error::other("partial insertion")))
+            .unwrap_err()
+            .to_string(),
+        "partial insertion"
+    );
 }
