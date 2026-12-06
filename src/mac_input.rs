@@ -48,7 +48,7 @@ fn should_release_buffer(escape: bool, count: usize, now_ms: u64, deadline_ms: u
 }
 
 fn suspend_input_buffer() {
-    let _ = EDITING.fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+    let _ = EDITING.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
         matches!(state, 1 | 2).then_some(EDIT_SUSPENDED)
     });
 }
@@ -123,7 +123,8 @@ pub(super) fn paste_modifiers_released() -> bool {
     (unsafe { CGEventSourceFlagsState(0) }) & MODIFIER_FLAGS == 0
 }
 
-pub(super) fn paste_to(pid: i32) -> io::Result<()> {
+#[cfg(feature = "gui")]
+pub(super) fn paste_to(pid: i32, version: isize) -> io::Result<()> {
     if !unsafe { CGPreflightPostEventAccess() } {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -134,13 +135,20 @@ pub(super) fn paste_to(pid: i32) -> io::Result<()> {
     const COMMAND: u64 = 1 << 20;
     let down = Cf::take(unsafe { CGEventCreateKeyboardEvent(NULL, V, true) })?;
     let up = Cf::take(unsafe { CGEventCreateKeyboardEvent(NULL, V, false) })?;
-    for event in [down, up] {
-        unsafe {
-            CGEventSetFlags(event.get(), COMMAND);
-            CGEventPostToPid(pid, event.get());
-        }
+    for event in [&down, &up] {
+        unsafe { CGEventSetFlags(event.get(), COMMAND) };
     }
-    Ok(())
+    crate::edit::paste_if_clipboard_unchanged(
+        version,
+        || objc2_app_kit::NSPasteboard::generalPasteboard().changeCount(),
+        || {
+            unsafe {
+                CGEventPostToPid(pid, down.get());
+                CGEventPostToPid(pid, up.get());
+            }
+            Ok(())
+        },
+    )
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]

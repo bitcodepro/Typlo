@@ -648,7 +648,7 @@ pub(crate) fn history_origin() -> Option<[u32; 2]> {
 }
 
 #[cfg(feature = "gui")]
-pub(crate) fn paste_history(pid: u32) -> io::Result<()> {
+pub(crate) fn paste_history(pid: u32, version: isize) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_millis(1200);
     let pid = i32::try_from(pid).map_err(io::Error::other)?;
     let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
@@ -658,7 +658,7 @@ pub(crate) fn paste_history(pid: u32) -> io::Result<()> {
             .is_some_and(|app| app.processIdentifier() == pid)
             && input::paste_modifiers_released()
         {
-            return input::paste_to(pid);
+            return input::paste_to(pid, version);
         }
         if std::time::Instant::now() >= deadline {
             return Err(io::ErrorKind::Interrupted.into());

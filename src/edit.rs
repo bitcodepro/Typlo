@@ -5,6 +5,28 @@ use crate::{
 };
 use std::{io, ops::Range};
 
+#[cfg(all(feature = "gui", any(windows, target_os = "macos")))]
+pub(crate) fn paste_if_clipboard_unchanged<T: Eq>(
+    published: T,
+    current: impl FnOnce() -> T,
+    send: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    if current() != published {
+        return Err(io::Error::other(crate::locale::text(
+            "rust.errors.originChanged",
+            "The original field or clipboard changed",
+        )));
+    }
+    send()
+}
+
+#[cfg(all(test, feature = "gui", any(windows, target_os = "macos")))]
+#[test]
+fn clipboard_change_cancels_paste_dispatch() {
+    assert!(paste_if_clipboard_unchanged(7, || 8, || panic!("dispatched stale paste")).is_err());
+    assert!(paste_if_clipboard_unchanged(7, || 7, || Ok(())).is_ok());
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot<T> {
     pub target: T,
