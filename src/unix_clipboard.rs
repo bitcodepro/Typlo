@@ -586,18 +586,28 @@ pub use platform::start;
 pub use platform::{convert_clipboard, record, watch_wayland, wayland};
 #[cfg(target_os = "macos")]
 pub(crate) const DISMISS_HISTORY: [u8; 8] = [255; 8];
+#[cfg(target_os = "macos")]
+pub(crate) const HISTORY_PASTE_REPLY: u32 = u32::MAX - 1;
 
 pub fn open_history(profile: &Path) -> io::Result<std::process::Child> {
     open_history_at(profile, None)
 }
 
 fn open_history_at(profile: &Path, origin: Option<[u32; 2]>) -> io::Result<std::process::Child> {
-    std::process::Command::new(crate::jobs::gui()?)
+    history_command(profile, origin)?.spawn()
+}
+
+pub(crate) fn history_command(
+    profile: &Path,
+    origin: Option<[u32; 2]>,
+) -> io::Result<std::process::Command> {
+    let mut command = std::process::Command::new(crate::jobs::gui()?);
+    command
         .arg("--history")
         .arg(profile)
         .args(origin.unwrap_or_default().map(|value| value.to_string()))
-        .stdin(std::process::Stdio::piped())
-        .spawn()
+        .stdin(std::process::Stdio::piped());
+    Ok(command)
 }
 
 pub fn history_action(profile: &Path, child: &mut Option<std::process::Child>) -> io::Result<()> {

@@ -15,7 +15,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, OnceLock, RwLock,
         atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
     },
@@ -51,7 +51,7 @@ fn should_release_buffer(escape: bool, count: usize, now_ms: u64, deadline_ms: u
 }
 
 fn suspend_input_buffer() {
-    let _ = EDITING.fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+    let _ = EDITING.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
         matches!(state, 1 | 2).then_some(EDIT_SUSPENDED)
     });
 }
@@ -218,7 +218,8 @@ pub(super) fn paste_modifiers_released() -> bool {
     (unsafe { CGEventSourceFlagsState(0) }) & MODIFIER_FLAGS == 0
 }
 
-pub(super) fn paste_to(pid: i32) -> io::Result<()> {
+#[cfg(feature = "gui")]
+pub(super) fn paste_to(pid: i32, version: isize) -> io::Result<()> {
     if !unsafe { CGPreflightPostEventAccess() } {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -229,13 +230,20 @@ pub(super) fn paste_to(pid: i32) -> io::Result<()> {
     const COMMAND: u64 = 1 << 20;
     let down = Cf::take(unsafe { CGEventCreateKeyboardEvent(NULL, V, true) })?;
     let up = Cf::take(unsafe { CGEventCreateKeyboardEvent(NULL, V, false) })?;
-    for event in [down, up] {
-        unsafe {
-            CGEventSetFlags(event.get(), COMMAND);
-            CGEventPostToPid(pid, event.get());
-        }
+    for event in [&down, &up] {
+        unsafe { CGEventSetFlags(event.get(), COMMAND) };
     }
-    Ok(())
+    crate::edit::paste_if_clipboard_unchanged(
+        version,
+        || objc2_app_kit::NSPasteboard::generalPasteboard().changeCount(),
+        || {
+            unsafe {
+                CGEventPostToPid(pid, down.get());
+                CGEventPostToPid(pid, up.get());
+            }
+            Ok(())
+        },
+    )
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -423,6 +431,12 @@ struct Tap {
 
 enum Message {
     DismissUnfocusedHistory,
+    OpenHistory(Option<[u32; 2]>),
+    PasteHistory {
+        child: u32,
+        generation: u32,
+        version: isize,
+    },
     Command(Operation, usize, Instant),
     Key(Input, i32, usize),
 }
@@ -693,8 +707,11 @@ pub(super) fn run(
     let bindings = Arc::new(RwLock::new(Bindings::new(&settings)?));
     let revision = Arc::new(AtomicUsize::new(0));
     let (sender, receiver) = mpsc::sync_channel(64);
-    let history = Arc::new(Mutex::new(super::tray::History::default()));
-    let tray = super::tray::Tray::new(profile, Arc::clone(&history))?;
+    let tray_sender = sender.clone();
+    let tray = super::tray::Tray::new(profile, move || {
+        let _ = tray_sender.try_send(Message::OpenHistory(super::history_origin()));
+    })?;
+    let history_sender = sender.clone();
     let main = objc2::MainThreadMarker::new()
         .ok_or_else(|| io::Error::other("Typlo requires the macOS main thread"))?;
     let mut context = Tap {
@@ -756,7 +773,7 @@ pub(super) fn run(
                 bindings,
                 revision,
                 receiver,
-                history,
+                history_sender,
                 shutdown,
                 &mut started,
             );
@@ -876,7 +893,7 @@ fn process(
     bindings: Arc<RwLock<Bindings>>,
     revision: Arc<AtomicUsize>,
     receiver: mpsc::Receiver<Message>,
-    history: super::tray::HistoryWindow,
+    history_sender: SyncSender<Message>,
     shutdown: crate::unix_desktop::Shutdown,
     started: &mut Option<mpsc::Sender<()>>,
 ) -> io::Result<()> {
@@ -884,6 +901,14 @@ fn process(
     let mut stored = dictionary.read_settings()?;
     let mut last_check = Instant::now();
     let mut editor = AxEditor::new()?;
+    let mut history = super::history::History::default();
+    let request_paste = move |child, generation, version| {
+        let _ = history_sender.send(Message::PasteHistory {
+            child,
+            generation,
+            version,
+        });
+    };
     let mut keyboard = Keyboard::load()?;
     let mut inhibit = crate::unix_desktop::Inhibit::default();
     if let Err(error) = inhibit.apply(settings.keep_screen_on) {
@@ -906,6 +931,7 @@ fn process(
     let mut last_input = 0usize;
     let mut automatic = None;
     let mut pending_shortcut = None;
+    let mut pending_history_opening = None;
     let groups = || {
         Keyboard::load().map(|keyboard| {
             keyboard
@@ -978,13 +1004,19 @@ fn process(
             200
         };
         let waiting_for_shortcut = pending_shortcut.is_some();
-        let receive_wait = if waiting_for_shortcut { 8 } else { wait };
-        let message = receiver.recv_timeout(Duration::from_millis(receive_wait));
+        let wait = Duration::from_millis(if waiting_for_shortcut { 8 } else { wait });
+        let receive_wait = history.poll_interval().map_or(wait, |poll| wait.min(poll));
+        let message = receiver.recv_timeout(receive_wait);
         let queued_shortcut = matches!(&message, Ok(Message::Command(..)));
         if let Ok(Message::Command(operation, expected, deadline)) = &message {
             automatic = None;
             pending_shortcut = None;
+            pending_history_opening = None;
             if revision.load(Ordering::Acquire) == *expected && Instant::now() < *deadline {
+                if matches!(operation, Operation::Command(Action::History)) {
+                    pending_history_opening =
+                        Some(history.capture(&editor, super::history_origin()));
+                }
                 if !operation.needs_original_field() {
                     pending_shortcut = Some(PendingShortcut {
                         operation: *operation,
@@ -1024,18 +1056,36 @@ fn process(
                 Some((operation, expected, deadline)) => {
                     Ok(Message::Command(operation, expected, deadline))
                 }
-                None => Err(mpsc::RecvTimeoutError::Timeout),
+                None => {
+                    if pending_shortcut.is_none() {
+                        pending_history_opening = None;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                }
             }
         } else {
             message
         };
         match message {
             Ok(Message::DismissUnfocusedHistory) => {
-                if let Some([_, foreground]) = super::history_origin()
-                    && let Ok(mut history) = history.lock()
-                    && let Err(error) = history.dismiss_if_unfocused(foreground)
-                {
+                let foreground = super::history_origin().map(|[_, pid]| pid);
+                if let Err(error) = history.dismiss(foreground) {
                     crate::runtime_error!("Typlo clipboard dismissal: {error}");
+                }
+            }
+            Ok(Message::OpenHistory(origin)) => {
+                let opening = history.capture(&editor, origin);
+                if let Err(error) = history.show(&profile, opening, request_paste.clone()) {
+                    crate::runtime_error!("Typlo clipboard: {error}");
+                }
+            }
+            Ok(Message::PasteHistory {
+                child,
+                generation,
+                version,
+            }) => {
+                if let Err(error) = history.request_paste(child, generation, version) {
+                    crate::runtime_error!("Typlo clipboard reply: {error}");
                 }
             }
             Ok(Message::Key(input, pid, sequence)) => {
@@ -1091,11 +1141,8 @@ fn process(
                     }
                     continue;
                 }
-                if matches!(command, Operation::Command(Action::History)) {
-                    let origin = super::history_origin();
-                    if let Ok(mut history) = history.lock()
-                        && let Err(error) = history.show(&profile, origin)
-                    {
+                if let Some(opening) = pending_history_opening.take() {
+                    if let Err(error) = history.show(&profile, opening, request_paste.clone()) {
                         crate::runtime_error!("Typlo clipboard: {error}");
                     }
                     continue;
@@ -1223,6 +1270,7 @@ fn process(
             Err(mpsc::RecvTimeoutError::Timeout)
                 if !queued_shortcut
                     && !waiting_for_shortcut
+                    && receive_wait == wait
                     && !settings.applications.is_empty() =>
             {
                 editor.guard = None;
@@ -1238,6 +1286,9 @@ fn process(
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if let Err(error) = history.poll_paste(&editor) {
+            crate::runtime_error!("Typlo clipboard reply: {error}");
         }
         if let Some((pid, sequence, time)) = automatic
             && Instant::now() >= time

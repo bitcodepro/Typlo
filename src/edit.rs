@@ -5,6 +5,51 @@ use crate::{
 };
 use std::{io, ops::Range};
 
+#[cfg(all(feature = "gui", any(windows, target_os = "macos")))]
+pub(crate) fn paste_origin_changed() -> io::Error {
+    io::Error::other(crate::locale::text(
+        "rust.errors.originChanged",
+        "The original field or clipboard changed",
+    ))
+}
+
+#[cfg(all(feature = "gui", any(windows, target_os = "macos")))]
+pub(crate) fn verify_paste_target<T: Eq>(original: &T, current: &T) -> io::Result<()> {
+    if current != original {
+        return Err(paste_origin_changed());
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "gui", any(windows, target_os = "macos")))]
+#[test]
+fn paste_requires_the_same_process_window_and_field() {
+    let original = (47, 10, 20);
+    assert!(verify_paste_target(&original, &(47, 10, 20)).is_ok());
+    assert!(verify_paste_target(&original, &(47, 11, 20)).is_err());
+    assert!(verify_paste_target(&original, &(47, 10, 21)).is_err());
+    assert!(verify_paste_target(&original, &(48, 10, 20)).is_err());
+}
+
+#[cfg(all(feature = "gui", any(windows, target_os = "macos")))]
+pub(crate) fn paste_if_clipboard_unchanged<T: Eq>(
+    published: T,
+    current: impl FnOnce() -> T,
+    send: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    if current() != published {
+        return Err(paste_origin_changed());
+    }
+    send()
+}
+
+#[cfg(all(test, feature = "gui", any(windows, target_os = "macos")))]
+#[test]
+fn clipboard_change_cancels_paste_dispatch() {
+    assert!(paste_if_clipboard_unchanged(7, || 8, || panic!("dispatched stale paste")).is_err());
+    assert!(paste_if_clipboard_unchanged(7, || 7, || Ok(())).is_ok());
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot<T> {
     pub target: T,

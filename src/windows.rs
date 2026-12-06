@@ -2565,18 +2565,16 @@ pub fn paste_history(
         return Ok(());
     }
     wait_for_paste_target(foreground)?;
-    let editor = WinEdit::default();
-    if clipio::sequence() != sequence
-        || !editor.target().is_ok_and(|target| {
-            (target.foreground, target.edit, target.pid) == (foreground, edit, pid)
-        })
-        || clipio::sequence() != sequence
-    {
-        return Err(io::Error::other(crate::locale::text(
-            "rust.errors.originChanged",
-            "The original field or clipboard changed",
-        )));
+    if clipio::sequence() != sequence {
+        return Err(crate::edit::paste_origin_changed());
     }
+    let target = WinEdit::default()
+        .target()
+        .map_err(|_| crate::edit::paste_origin_changed())?;
+    crate::edit::verify_paste_target(
+        &(foreground, edit, pid),
+        &(target.foreground, target.edit, target.pid),
+    )?;
     let key = |key, flags| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -2593,24 +2591,26 @@ pub fn paste_history(
         key(u16::from(b'V'), KEYEVENTF_KEYUP),
         key(VK_CONTROL, KEYEVENTF_KEYUP),
     ];
-    if unsafe {
-        SendInput(
-            inputs.len() as u32,
-            inputs.as_ptr(),
-            size_of::<INPUT>() as i32,
-        )
-    } != inputs.len() as u32
-    {
-        let release = key(VK_CONTROL, KEYEVENTF_KEYUP);
-        unsafe {
-            SendInput(1, &release, size_of::<INPUT>() as i32);
+    crate::edit::paste_if_clipboard_unchanged(sequence, clipio::sequence, || {
+        if unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                size_of::<INPUT>() as i32,
+            )
+        } != inputs.len() as u32
+        {
+            let release = key(VK_CONTROL, KEYEVENTF_KEYUP);
+            unsafe {
+                SendInput(1, &release, size_of::<INPUT>() as i32);
+            }
+            return Err(io::Error::other(crate::locale::text(
+                "rust.errors.pasteRejected",
+                "Windows did not accept the paste command",
+            )));
         }
-        return Err(io::Error::other(crate::locale::text(
-            "rust.errors.pasteRejected",
-            "Windows did not accept the paste command",
-        )));
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn sync_activity_timer(window: HWND, enabled: bool) {
