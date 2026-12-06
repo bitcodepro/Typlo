@@ -190,6 +190,14 @@ fn guarded_mac_write_preserves_plain_text_file_lists_and_images() {
 }
 
 pub fn run(profile: PathBuf, origin: Option<[u32; 2]>) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "macos")]
+    let paste_target = {
+        let mut target = crate::macos::HistoryPaste::new()?;
+        if let Some([_, pid]) = origin {
+            target.capture(pid);
+        }
+        target
+    };
     let store = History::open(&profile)?;
     let appearance = crate::locale::load(&profile);
     let move_up = appearance.history_move_to_top;
@@ -254,6 +262,8 @@ pub fn run(profile: PathBuf, origin: Option<[u32; 2]>) -> Result<(), Box<dyn std
                 origin,
                 #[cfg(target_os = "macos")]
                 paste_result: None,
+                #[cfg(target_os = "macos")]
+                paste_target,
                 move_up,
                 entries: Vec::new(),
                 viewer: None,
@@ -294,6 +304,8 @@ struct View {
     origin: Option<[u32; 2]>,
     #[cfg(target_os = "macos")]
     paste_result: Option<(i64, mpsc::Receiver<io::Result<()>>)>,
+    #[cfg(target_os = "macos")]
+    paste_target: crate::macos::HistoryPaste,
     move_up: bool,
     entries: Vec<Entry>,
     viewer: Option<Viewer>,
@@ -417,15 +429,7 @@ impl View {
         self.write_clipboard(id, plain)?;
         #[cfg(target_os = "macos")]
         if let Some([_, pid]) = self.origin.filter(|[_, pid]| *pid != std::process::id()) {
-            crate::restore_edit_origin(pid as usize)?;
-            let (send, receive) = mpsc::channel();
-            let ctx = ui.ctx().clone();
-            std::thread::Builder::new()
-                .name("typlo-history-paste".into())
-                .spawn(move || {
-                    let _ = send.send(crate::macos::paste_history(pid, version));
-                    ctx.request_repaint();
-                })?;
+            let receive = self.paste_target.paste(pid, version, ui.ctx())?;
             self.paste_result = Some((id, receive));
             return Ok(true);
         }
@@ -661,8 +665,10 @@ impl eframe::App for View {
     }
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if let Ok(command) = self.commands.try_recv() {
-            if command.is_some_and(|[_, pid]| pid != std::process::id()) {
-                self.origin = command;
+            if let Some([window, pid]) = command.filter(|[_, pid]| *pid != std::process::id()) {
+                #[cfg(target_os = "macos")]
+                self.paste_target.capture(pid);
+                self.origin = Some([window, pid]);
                 self.focus_search = true;
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::Visible(true));

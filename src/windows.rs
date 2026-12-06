@@ -2565,17 +2565,16 @@ pub fn paste_history(
         return Ok(());
     }
     wait_for_paste_target(foreground)?;
-    let editor = WinEdit::default();
-    if clipio::sequence() != sequence
-        || !editor.target().is_ok_and(|target| {
-            (target.foreground, target.edit, target.pid) == (foreground, edit, pid)
-        })
-    {
-        return Err(io::Error::other(crate::locale::text(
-            "rust.errors.originChanged",
-            "The original field or clipboard changed",
-        )));
+    if clipio::sequence() != sequence {
+        return Err(crate::edit::paste_origin_changed());
     }
+    let target = WinEdit::default()
+        .target()
+        .map_err(|_| crate::edit::paste_origin_changed())?;
+    crate::edit::verify_paste_target(
+        &(foreground, edit, pid),
+        &(target.foreground, target.edit, target.pid),
+    )?;
     let key = |key, flags| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
