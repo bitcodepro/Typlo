@@ -77,6 +77,8 @@ jobs:
       - name: Test macOS build and update code
         run: cargo test --locked --target aarch64-apple-darwin --features gui --lib
       - name: Package and verify Typlo.app
+        env:
+          TYPLO_MACOS_TEAM_ID: ${{ vars.TYPLO_MACOS_TEAM_ID }}
         run: |
           set -euo pipefail
           stage="$(mktemp -d "$RUNNER_TEMP/typlo-macos.XXXXXX")"
@@ -113,8 +115,7 @@ jobs:
           test "$(lipo -archs "$app/Contents/MacOS/Typlo")" = arm64
           test -d "$app/Contents/MacOS/resources/spelling"
           test "$(find "$app/Contents/MacOS" -type f | wc -l | tr -d ' ')" = 1
-          codesign --force --sign - "$app"
-          codesign --verify --deep --strict "$app"
+          bash tools/sign-macos-app.sh "$app"
           archive="$RUNNER_TEMP/typlo-macos-arm64-$RELEASE_TAG.tar.gz"
           COPYFILE_DISABLE=1 tar -czf "$archive" -C "$stage" Typlo.app README.md LICENSE
           digest=$(shasum -a 256 "$archive" | cut -d' ' -f1)
