@@ -44,7 +44,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSButton", "NSControl", "NSView", "NSMenu", "NSMenuItem",
     "NSWindow", "NSScreen", "NSGraphics", "NSColor", "NSBezierPath",
 ] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSString", "NSObject", "NSTimer", "NSRunLoop", "NSNotification"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSString", "NSObject", "NSTimer", "NSRunLoop", "NSNotification", "NSDictionary", "NSValue"] }
 
 [target.'cfg(windows)'.dependencies]
 base64 = "0.22"
