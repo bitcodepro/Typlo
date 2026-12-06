@@ -32,7 +32,7 @@ pub(super) const EVENT_MASK: u64 = (1 << 1)
     | (1 << 26)
     | (1 << 27);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Screen {
     id: u32,
     frame: NSRect,
@@ -126,6 +126,7 @@ struct Canvas {
     pressed: Option<usize>,
     previous: Option<NSPoint>,
     screens: Vec<Screen>,
+    screen_revision: u64,
     strokes: VecDeque<Stroke>,
     changed: bool,
 }
@@ -137,6 +138,7 @@ impl Default for Canvas {
             pressed: None,
             previous: None,
             screens: Vec::new(),
+            screen_revision: 0,
             strokes: VecDeque::new(),
             changed: false,
         }
@@ -194,7 +196,11 @@ impl Canvas {
     }
 
     fn update_screens(&mut self, screens: Vec<Screen>) {
+        if self.screens == screens {
+            return;
+        }
         self.screens = screens;
+        self.screen_revision = self.screen_revision.wrapping_add(1);
         // The next mouse sample starts a new segment in the new coordinate space.
         self.previous = None;
     }
@@ -354,10 +360,19 @@ define_class!(
     }
 );
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PendingGesture {
+    Ignore,
+    AwaitDrag,
+    Draw,
+    Replay { rebase: bool },
+}
+
 pub(super) struct PendingClick {
     pub(super) event: super::Cf,
     index: usize,
     origin: NSPoint,
+    screen_revision: u64,
 }
 
 impl PendingClick {
@@ -366,6 +381,7 @@ impl PendingClick {
         button: i64,
         modifiers: u32,
         origin: NSPoint,
+        screen_revision: u64,
         shortcut: DrawingShortcut,
         copy: impl FnOnce() -> Option<super::Cf>,
     ) -> Option<Self> {
@@ -383,21 +399,36 @@ impl PendingClick {
                     event,
                     index,
                     origin,
+                    screen_revision,
                 })
             })
             .flatten()
     }
 
-    pub(super) fn released(&self, kind: u32) -> bool {
-        kind == UP[self.index]
+    pub(super) fn has_stale_origin(&self, screen_revision: u64) -> bool {
+        self.screen_revision != screen_revision
     }
 
-    pub(super) fn dragged(&self, kind: u32, point: NSPoint) -> bool {
-        kind == DRAG[self.index] && drag_threshold(self.origin, point)
-    }
-
-    pub(super) fn undecided_drag(&self, kind: u32) -> bool {
-        kind == DRAG[self.index]
+    pub(super) fn on_event(
+        &self,
+        kind: u32,
+        point: NSPoint,
+        screen_revision: u64,
+    ) -> PendingGesture {
+        let stale = self.has_stale_origin(screen_revision);
+        if kind == DRAG[self.index] {
+            if stale {
+                PendingGesture::Replay { rebase: true }
+            } else if drag_threshold(self.origin, point) {
+                PendingGesture::Draw
+            } else {
+                PendingGesture::AwaitDrag
+            }
+        } else if kind == UP[self.index] || DOWN.contains(&kind) {
+            PendingGesture::Replay { rebase: stale }
+        } else {
+            PendingGesture::Ignore
+        }
     }
 }
 
@@ -452,6 +483,10 @@ impl Drawing {
         }
     }
 
+    pub(super) fn screen_revision(&self) -> u64 {
+        self.canvas.borrow().screen_revision
+    }
+
     pub(super) fn start(&self, pending: PendingClick) {
         self.canvas
             .borrow_mut()
@@ -487,7 +522,7 @@ fn draws_only_with_the_configured_gesture_and_wheel_applies_to_future_strokes() 
     let point = NSPoint::new(100., 200.);
     let shortcut = DrawingShortcut::default();
     let candidate = || {
-        PendingClick::start(1, 0, 2, point, shortcut, || {
+        PendingClick::start(1, 0, 2, point, 0, shortcut, || {
             super::Cf::string("test click").ok()
         })
         .unwrap()
@@ -496,12 +531,21 @@ fn draws_only_with_the_configured_gesture_and_wheel_applies_to_future_strokes() 
     assert!(!canvas.event(SCROLL, point, 1));
     let click = candidate();
     assert!(!canvas.event(SCROLL, point, 1));
-    assert!(click.released(2));
-    assert!(!click.dragged(6, NSPoint::new(102., 200.)));
+    assert_eq!(
+        click.on_event(UP[0], point, 0),
+        PendingGesture::Replay { rebase: false }
+    );
+    assert_eq!(
+        click.on_event(DRAG[0], NSPoint::new(102., 200.), 0),
+        PendingGesture::AwaitDrag
+    );
     assert!(canvas.strokes.is_empty());
 
     let drag = candidate();
-    assert!(drag.dragged(6, NSPoint::new(120., 200.)));
+    assert_eq!(
+        drag.on_event(DRAG[0], NSPoint::new(120., 200.), 0),
+        PendingGesture::Draw
+    );
     canvas.start(drag.index, drag.origin);
     assert!(canvas.event(6, NSPoint::new(120., 200.), 0));
     assert!(canvas.event(SCROLL, point, 1));
@@ -584,4 +628,51 @@ fn existing_strokes_keep_their_display_and_local_position_when_primary_changes()
         (latest.screen, latest.start, latest.end),
         (2, NSPoint::new(40., 50.), NSPoint::new(40., 50.))
     );
+}
+
+#[cfg(test)]
+#[test]
+fn reconfiguring_screens_replays_a_pending_click_without_starting_a_stroke() {
+    let display = |id, x| {
+        Screen::new(
+            id,
+            NSRect::new(NSPoint::new(x, 0.), NSSize::new(100., 100.)),
+            100.,
+        )
+    };
+    let mut canvas = Canvas {
+        screens: vec![display(1, 0.), display(2, 100.)],
+        ..Canvas::default()
+    };
+    let original = NSPoint::new(120., 25.);
+    let pending = PendingClick::start(
+        DOWN[0],
+        0,
+        2,
+        original,
+        canvas.screen_revision,
+        DrawingShortcut::default(),
+        || super::Cf::string("test mouse down").ok(),
+    )
+    .unwrap();
+
+    canvas.update_screens(canvas.screens.clone());
+    assert_eq!(
+        pending.on_event(DRAG[0], NSPoint::new(121., 25.), canvas.screen_revision),
+        PendingGesture::AwaitDrag
+    );
+
+    canvas.update_screens(vec![display(2, 0.), display(1, -100.)]);
+    // One point of motion on display 2 became 99 points in the desktop coordinates.
+    let moved = NSPoint::new(21., 25.);
+    assert!(drag_threshold(original, moved));
+    assert_eq!(
+        pending.on_event(DRAG[0], moved, canvas.screen_revision),
+        PendingGesture::Replay { rebase: true }
+    );
+    assert_eq!(
+        pending.on_event(UP[0], moved, canvas.screen_revision),
+        PendingGesture::Replay { rebase: true }
+    );
+    assert!(canvas.strokes.is_empty());
 }

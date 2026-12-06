@@ -1,4 +1,4 @@
-use super::drawing::{self, Drawing, PendingClick};
+use super::drawing::{self, Drawing, PendingClick, PendingGesture};
 use super::{AxEditor, Cf, Keyboard, NULL, Raw, unsupported};
 use crate::{
     config,
@@ -104,6 +104,8 @@ unsafe extern "C" {
     fn CGEventTapIsEnabled(tap: Raw) -> bool;
     fn CGEventGetFlags(event: Raw) -> u64;
     fn CGEventGetLocation(event: Raw) -> objc2_foundation::NSPoint;
+    fn CGEventSetLocation(event: Raw, location: objc2_foundation::NSPoint);
+    fn CGEventCreate(source: Raw) -> Raw;
     fn CGEventGetIntegerValueField(event: Raw, field: u32) -> i64;
     fn CGEventSourceFlagsState(state: i32) -> u64;
     fn CGEventCreateCopy(event: Raw) -> Raw;
@@ -465,7 +467,14 @@ unsafe extern "C" fn observe_mouse(proxy: Raw, kind: u32, event: Raw, context: *
         state.drawing.released();
         unsafe { CGEventTapEnable(state.mouse_port, true) };
         if let Some(pending) = state.pending_mouse.take() {
-            unsafe { CGEventTapPostEvent(proxy, pending.event.get()) };
+            if !pending.has_stale_origin(state.drawing.screen_revision()) {
+                unsafe { CGEventTapPostEvent(proxy, pending.event.get()) };
+            } else if let Ok(pointer) = Cf::take(unsafe { CGEventCreate(NULL) }) {
+                unsafe {
+                    CGEventSetLocation(pending.event.get(), CGEventGetLocation(pointer.get()));
+                    CGEventTapPostEvent(proxy, pending.event.get());
+                }
+            }
         }
         return event;
     }
@@ -490,16 +499,23 @@ unsafe extern "C" fn observe_mouse(proxy: Raw, kind: u32, event: Raw, context: *
     });
     let point = unsafe { CGEventGetLocation(event) };
     let button_down = matches!(kind, 1 | 3 | 25);
+    let screen_revision = state.drawing.screen_revision();
     if let Some(pending) = &state.pending_mouse {
-        if pending.dragged(kind, point) {
-            state
+        match pending.on_event(kind, point, screen_revision) {
+            PendingGesture::Draw => state
                 .drawing
-                .start(state.pending_mouse.take().expect("pending drawing click"));
-        } else if pending.undecided_drag(kind) {
-            return NULL;
-        } else if pending.released(kind) || button_down {
-            let pending = state.pending_mouse.take().expect("pending drawing click");
-            unsafe { CGEventTapPostEvent(proxy, pending.event.get()) };
+                .start(state.pending_mouse.take().expect("pending drawing click")),
+            PendingGesture::AwaitDrag => return NULL,
+            PendingGesture::Replay { rebase } => {
+                let pending = state.pending_mouse.take().expect("pending drawing click");
+                unsafe {
+                    if rebase {
+                        CGEventSetLocation(pending.event.get(), point);
+                    }
+                    CGEventTapPostEvent(proxy, pending.event.get());
+                }
+            }
+            PendingGesture::Ignore => {}
         }
     }
     let drawing = state.drawing.pointer(kind, point, unsafe {
@@ -513,6 +529,7 @@ unsafe extern "C" fn observe_mouse(proxy: Raw, kind: u32, event: Raw, context: *
         unsafe { CGEventGetIntegerValueField(event, 3) },
         modifiers,
         point,
+        screen_revision,
         shortcut,
         || Cf::take(unsafe { CGEventCreateCopy(event) }).ok(),
     );
