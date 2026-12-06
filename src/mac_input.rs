@@ -838,8 +838,12 @@ fn process(
         }
         if last_check.elapsed() >= Duration::from_secs(2) {
             last_check = Instant::now();
-            let next = dictionary.read_settings()?;
-            if next != stored {
+            let next = match dictionary.read_settings() {
+                Ok(next) => next,
+                Err(error) if crate::dictionary::is_busy(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            if next != stored || !settings.mac_screenshot_shortcut_migrated {
                 if let Ok(next) = config::load(&profile)
                     && let Ok(shortcuts) = Bindings::new(&next)
                     && let Ok(mut current) = bindings.write()

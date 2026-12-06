@@ -96,13 +96,10 @@ impl Default for ApplicationRule {
 
 impl Config {
     #[cfg(target_os = "macos")]
-    fn migrate_mac_screenshot_shortcut(&mut self) -> bool {
-        if self.mac_screenshot_shortcut_migrated {
-            return false;
-        }
+    fn migrate_mac_screenshot_shortcut(&mut self) {
         self.mac_screenshot_shortcut_migrated = true;
         if !Chord::parse(&self.hotkeys.capture_copy).is_some_and(Chord::screen_capture) {
-            return true;
+            return;
         }
         let previous = std::mem::replace(&mut self.hotkeys.capture_copy, "Fn+Shift+S".into());
         if self
@@ -113,7 +110,6 @@ impl Config {
         {
             self.hotkeys.capture_copy = previous;
         }
-        true
     }
 
     pub(crate) fn direct_bindings(
@@ -368,9 +364,11 @@ fn read_saved(directory: &Path) -> io::Result<Option<(Config, Vec<u8>)>> {
     let mut snapshot = snapshot;
     #[cfg(target_os = "macos")]
     while let Some((settings, data, from_database)) = &mut snapshot {
-        if !settings.migrate_mac_screenshot_shortcut() {
+        if settings.mac_screenshot_shortcut_migrated {
             break;
         }
+        let mut migrated_settings = settings.clone();
+        migrated_settings.migrate_mac_screenshot_shortcut();
         // Preserve unrelated settings, including keys this version does not understand.
         let mut document: serde_json::Value =
             serde_json::from_slice(data).map_err(io::Error::other)?;
@@ -384,16 +382,25 @@ fn read_saved(directory: &Path) -> io::Result<Option<(Config, Vec<u8>)>> {
         {
             hotkeys.insert(
                 "capture_copy".into(),
-                settings.hotkeys.capture_copy.clone().into(),
+                migrated_settings.hotkeys.capture_copy.clone().into(),
             );
         }
         let migrated = serde_json::to_vec(&document).map_err(io::Error::other)?;
         let previous = from_database.then_some(data.as_slice());
-        if dictionary.write_migrated_settings(previous, &migrated)? {
-            *data = migrated;
-            break;
+        match dictionary.write_migrated_settings(previous, &migrated) {
+            Ok(true) => {
+                *settings = migrated_settings;
+                *data = migrated;
+                break;
+            }
+            Ok(false) => match read_snapshot() {
+                Ok(next) => snapshot = next,
+                Err(error) if crate::dictionary::is_busy(&error) => break,
+                Err(error) => return Err(error),
+            },
+            Err(error) if crate::dictionary::is_busy(&error) => break,
+            Err(error) => return Err(error),
         }
-        snapshot = read_snapshot()?;
     }
     Ok(snapshot.map(|(settings, data, _)| (settings, data)))
 }
@@ -753,6 +760,36 @@ mod tests {
                 .unwrap();
             assert_eq!(load(profile.path()).unwrap().hotkeys.capture_copy, shortcut);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn loads_the_legacy_profile_while_a_writer_holds_the_database() {
+        let profile = tempfile::tempdir().unwrap();
+        let dictionary = crate::dictionary::Dictionary::new(profile.path());
+        let saved = br#"{"hotkeys":{"capture_copy":"Win+Shift+S"},"history_items":73}"#;
+        dictionary.write_settings(saved).unwrap();
+        let writer =
+            rusqlite::Connection::open(profile.path().join("personal-words.sqlite3")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let pending = load(profile.path()).unwrap();
+        assert_eq!(pending.hotkeys.capture_copy, "Win+Shift+S");
+        assert_eq!(pending.history_items, 73);
+        assert!(!pending.mac_screenshot_shortcut_migrated);
+        assert_eq!(
+            dictionary.read_settings().unwrap().as_deref(),
+            Some(saved.as_slice())
+        );
+
+        writer.execute_batch("ROLLBACK").unwrap();
+        let migrated = load(profile.path()).unwrap();
+        assert_eq!(migrated.hotkeys.capture_copy, "Fn+Shift+S");
+        assert!(migrated.mac_screenshot_shortcut_migrated);
+        assert_ne!(
+            dictionary.read_settings().unwrap().as_deref(),
+            Some(saved.as_slice())
+        );
     }
 
     #[cfg(windows)]
