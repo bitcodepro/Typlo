@@ -108,11 +108,6 @@ const SETTINGS_FIELDS: &[(&str, &str)] = &[
     ("startWithSystem", "start_with_windows"),
     ("preventScreenLock", "keep_screen_on"),
     ("drawingShortcut", "drawing_shortcut"),
-    #[cfg(windows)]
-    (
-        "windowsDrawingShortcutMigrated",
-        "windows_drawing_shortcut_migrated",
-    ),
 ];
 const HOTKEY_FIELDS: &[(&str, &str)] = &[
     ("englishHotkey", "english"),
@@ -275,16 +270,6 @@ fn drawing_shortcut_defaults_for_legacy_files_and_survives_export() {
     let document = settings_document(&settings, &[]).unwrap();
     let (restored, _) = convert_settings(&document).unwrap();
     assert_eq!(restored.drawing_shortcut, settings.drawing_shortcut);
-
-    #[cfg(windows)]
-    {
-        settings.drawing_shortcut.button = DrawingButton::Left;
-        settings.windows_drawing_shortcut_migrated = true;
-        let document = settings_document(&settings, &[]).unwrap();
-        let (restored, _) = convert_settings(&document).unwrap();
-        assert_eq!(restored.drawing_shortcut, settings.drawing_shortcut);
-        assert!(restored.windows_drawing_shortcut_migrated);
-    }
 }
 
 fn layout_id(layout: Language) -> io::Result<String> {
