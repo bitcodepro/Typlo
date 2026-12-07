@@ -247,6 +247,14 @@ pub fn run(profile: PathBuf, origin: Option<[u32; 2]>) -> Result<(), Box<dyn std
                         continue;
                     }
                     #[cfg(target_os = "macos")]
+                    if window == crate::unix_clipboard::HISTORY_PASTE_COPIED_ONLY {
+                        if signal.send(HistoryMessage::PasteCopiedOnly(pid)).is_err() {
+                            break;
+                        }
+                        gui.request_repaint();
+                        continue;
+                    }
+                    #[cfg(target_os = "macos")]
                     if window == crate::unix_clipboard::HISTORY_PASTE_REPLY {
                         let length = pid as usize;
                         if length > 2048 {
@@ -390,6 +398,8 @@ enum HistoryMessage {
     Open(Option<[u32; 2]>),
     #[cfg(target_os = "macos")]
     PastePrepared(u32),
+    #[cfg(target_os = "macos")]
+    PasteCopiedOnly(u32),
     #[cfg(target_os = "macos")]
     PasteResult(io::Result<()>),
 }
@@ -820,6 +830,22 @@ impl eframe::App for View {
         match self.commands.try_recv() {
             #[cfg(target_os = "macos")]
             Ok(HistoryMessage::PastePrepared(generation)) => self.activate_paste(generation, ui),
+            #[cfg(target_os = "macos")]
+            Ok(HistoryMessage::PasteCopiedOnly(generation)) => {
+                if self
+                    .paste_result
+                    .as_ref()
+                    .is_some_and(|pending| pending.generation == generation)
+                {
+                    let pending = self.paste_result.take().unwrap();
+                    let _ = self.store.touch(pending.id, self.move_up);
+                    self.status = tr("rust.history.copied", "Copied to clipboard").into();
+                    if pending.handoff {
+                        self.focus_seen = false;
+                        focus_history(ui.ctx());
+                    }
+                }
+            }
             #[cfg(target_os = "macos")]
             Ok(HistoryMessage::PasteResult(outcome)) => self.finish_paste(outcome, ui.ctx()),
             Ok(HistoryMessage::Open(command)) => {

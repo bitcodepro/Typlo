@@ -489,6 +489,8 @@ unsafe extern "C" fn observe_mouse(proxy: Raw, kind: u32, event: Raw, context: *
         .canceled_mouse
         .discard_stale(&mut state.pending_mouse, screen_revision);
     if kind >= u32::MAX - 1 {
+        // A paste may have missed clicks while the tap was disabled.
+        state.revision.fetch_add(1, Ordering::AcqRel);
         state.drawing.released();
         unsafe { CGEventTapEnable(state.mouse_port, true) };
         if let Some(pending) = state.pending_mouse.take() {
@@ -529,6 +531,7 @@ unsafe extern "C" fn observe_mouse(proxy: Raw, kind: u32, event: Raw, context: *
             PendingGesture::AwaitDrag => return NULL,
             PendingGesture::Replay => {
                 let pending = state.pending_mouse.take().expect("pending drawing click");
+                state.revision.fetch_add(1, Ordering::AcqRel);
                 unsafe { CGEventTapPostEvent(proxy, pending.event.get()) };
             }
             PendingGesture::Ignore => {}
@@ -705,6 +708,26 @@ unsafe extern "C" fn callback(proxy: Raw, kind: u32, event: Raw, context: *mut c
     event
 }
 
+#[derive(Default)]
+struct MouseObservation(RwLock<Option<usize>>);
+
+impl MouseObservation {
+    fn set_port(&self, port: Option<&Cf>) {
+        if let Ok(mut stored) = self.0.write() {
+            *stored = port.map(|port| port.get().expose_provenance());
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.0.read().is_ok_and(|port| {
+            // The main thread clears the handle under this lock before invalidating it.
+            port.is_some_and(|port| unsafe {
+                CGEventTapIsEnabled(std::ptr::with_exposed_provenance(port))
+            })
+        })
+    }
+}
+
 pub(super) fn run(
     profile: &Path,
     ready: Option<&Path>,
@@ -771,6 +794,8 @@ pub(super) fn run(
     crate::unix_clipboard::start(profile)?;
     let profile = profile.to_owned();
     let (started, startup) = mpsc::channel();
+    let mouse_observation = Arc::new(MouseObservation::default());
+    let worker_mouse_observation = Arc::clone(&mouse_observation);
     let worker = std::thread::Builder::new()
         .name("typlo-macos-input".into())
         .spawn(move || {
@@ -780,6 +805,7 @@ pub(super) fn run(
                 settings,
                 bindings,
                 revision,
+                &worker_mouse_observation,
                 receiver,
                 history_sender,
                 shutdown,
@@ -800,6 +826,7 @@ pub(super) fn run(
         if let Ok((mouse_port, mouse_source)) = &mouse {
             CFRunLoopAddSource(run_loop, mouse_source.get(), kCFRunLoopCommonModes);
             CGEventTapEnable(mouse_port.get(), true);
+            mouse_observation.set_port(Some(mouse_port));
         }
     }
     let ready_result = confirm_keyboard_startup(&startup, ready, || unsafe {
@@ -810,6 +837,7 @@ pub(super) fn run(
         tray.run();
         crate::runtime_log::write("INFO", format_args!("macOS resident stopped"));
     }
+    mouse_observation.set_port(None);
     unsafe {
         CFMachPortInvalidate(port.get());
         CFRunLoopRemoveSource(run_loop, source.get(), kCFRunLoopCommonModes);
@@ -900,6 +928,7 @@ fn process(
     mut settings: config::Config,
     bindings: Arc<RwLock<Bindings>>,
     revision: Arc<AtomicUsize>,
+    mouse_observation: &MouseObservation,
     receiver: mpsc::Receiver<Message>,
     history_sender: SyncSender<Message>,
     shutdown: crate::unix_desktop::Shutdown,
@@ -1093,7 +1122,9 @@ fn process(
                 request,
                 input_revision,
             }) => {
-                if let Err(error) = history.request_paste(child, request, input_revision) {
+                if let Err(error) = history.request_paste(child, request, input_revision, || {
+                    mouse_observation.enabled()
+                }) {
                     crate::runtime_error!("Typlo clipboard reply: {error}");
                 }
             }
@@ -1291,7 +1322,7 @@ fn process(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        if let Err(error) = history.poll_paste(&editor, &revision) {
+        if let Err(error) = history.poll_paste(&editor, &revision, || mouse_observation.enabled()) {
             crate::runtime_error!("Typlo clipboard reply: {error}");
         }
         if let Some((pid, sequence, time)) = automatic

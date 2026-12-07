@@ -4,8 +4,10 @@ use super::{
     AXUIElementCopyAttributeValue, AXUIElementCreateApplication, AXUIElementGetPid, Cf, NULL,
     input, status,
 };
+#[cfg(feature = "gui")]
+use crate::unix_clipboard::HISTORY_PASTE_PREPARED;
 use crate::unix_clipboard::{
-    DISMISS_HISTORY, HISTORY_PASTE_PREPARED, HISTORY_PASTE_REPLY, HistoryPasteRequest,
+    DISMISS_HISTORY, HISTORY_PASTE_COPIED_ONLY, HISTORY_PASTE_REPLY, HistoryPasteRequest,
     history_command,
 };
 use std::{
@@ -100,7 +102,7 @@ impl History {
             self.target = opening.target;
         }
         self.origin = pid;
-        self.generation = (self.generation % (HISTORY_PASTE_PREPARED - 1)) + 1;
+        self.generation = (self.generation % (HISTORY_PASTE_COPIED_ONLY - 1)) + 1;
         let origin = pid.map(|pid| [self.generation, pid]);
         if open {
             // A nonzero generation starts a new session even without a paste target.
@@ -141,6 +143,7 @@ impl History {
         child_pid: u32,
         request: HistoryPasteRequest,
         input_revision: usize,
+        observing_clicks: impl FnOnce() -> bool,
     ) -> io::Result<()> {
         if request.generation() != self.generation
             || self
@@ -156,14 +159,18 @@ impl History {
                 generation,
                 version,
             } => {
-                if self.target.is_none() {
+                if self.pending.is_some() {
+                    return Ok(());
+                }
+                let Some(target) = &self.target else {
                     return self.reply_to_paste(Err(io::Error::other(crate::locale::text(
                         "rust.errors.originUnavailable",
                         "The original window is unavailable",
                     ))));
-                }
-                if self.pending.is_some() {
-                    return Ok(());
+                };
+                if !target.can_paste(observing_clicks) {
+                    // The child has already written the chosen item to the clipboard.
+                    return self.reply_copied_only();
                 }
 
                 // Take the input snapshot before the popup gives up focus.
@@ -190,6 +197,14 @@ impl History {
             }
             HistoryPasteRequest::Activated { .. } => {
                 if let Some(pending) = &mut self.pending {
+                    if self
+                        .target
+                        .as_ref()
+                        .is_some_and(|target| !target.can_paste(observing_clicks))
+                    {
+                        self.pending = None;
+                        return self.reply_copied_only();
+                    }
                     pending.activated = true;
                     pending.next_check = Instant::now();
                 }
@@ -208,7 +223,7 @@ impl History {
         }
         #[cfg(not(feature = "gui"))]
         {
-            let _ = input_revision;
+            let _ = (input_revision, observing_clicks);
             if let HistoryPasteRequest::Prepare { version, .. } = request {
                 let _ = version;
                 self.reply_to_paste(Err(io::ErrorKind::Unsupported.into()))
@@ -230,16 +245,21 @@ impl History {
         &mut self,
         editor: &AxEditor,
         input_revision: &AtomicUsize,
+        observing_clicks: impl Fn() -> bool,
     ) -> io::Result<()> {
         #[cfg(not(feature = "gui"))]
-        let _ = (editor, input_revision);
+        let _ = (editor, input_revision, observing_clicks);
         #[cfg(feature = "gui")]
         if let Some(pending) = &mut self.pending {
             let now = Instant::now();
             if now >= pending.next_check {
                 let result = match (self.child.as_mut(), self.target.as_ref()) {
                     (Some(child), Some(target)) => {
-                        pending.poll(now, editor, child, target, input_revision)
+                        if !target.can_paste(&observing_clicks) {
+                            self.pending = None;
+                            return self.reply_copied_only();
+                        }
+                        pending.poll(now, editor, child, target, input_revision, observing_clicks)
                     }
                     _ => Some(Err(io::ErrorKind::Interrupted.into())),
                 };
@@ -250,6 +270,23 @@ impl History {
             }
         }
         Ok(())
+    }
+
+    #[cfg(feature = "gui")]
+    fn reply_copied_only(&mut self) -> io::Result<()> {
+        crate::runtime_log::write(
+            "WARN",
+            format_args!("Clipboard history copied without pasting: mouse observation unavailable"),
+        );
+        let reply = [
+            HISTORY_PASTE_COPIED_ONLY.to_le_bytes(),
+            self.generation.to_le_bytes(),
+        ]
+        .concat();
+        match self.send(&reply) {
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            result => result,
+        }
     }
 
     fn reply_to_paste(&mut self, result: io::Result<()>) -> io::Result<()> {
@@ -306,6 +343,13 @@ struct HistoryTarget<T = Cf> {
     window: HistoryWindow<T>,
     field: Option<T>,
     document: Option<T>,
+}
+
+#[cfg(feature = "gui")]
+impl<T> HistoryTarget<T> {
+    fn can_paste(&self, observing_clicks: impl FnOnce() -> bool) -> bool {
+        self.field.is_some() || observing_clicks()
+    }
 }
 
 #[cfg(feature = "gui")]
@@ -440,6 +484,7 @@ impl PendingPaste {
         child: &mut Child,
         original: &HistoryTarget,
         input_revision: &AtomicUsize,
+        observing_clicks: impl FnOnce() -> bool,
     ) -> Option<io::Result<()>> {
         match child.try_wait() {
             Ok(None) => {}
@@ -471,6 +516,7 @@ impl PendingPaste {
                 }
                 input::paste_to(original.pid, version, || {
                     app_is_frontmost(original.pid)
+                        && original.can_paste(observing_clicks)
                         && input_revision.load(Ordering::Acquire) == expected_input
                 })
             },
@@ -695,6 +741,84 @@ fn pending_paste_never_dispatches_after_input_changes_during_focus_verification(
 
 #[cfg(all(test, feature = "gui"))]
 #[test]
+fn window_only_paste_copies_without_mouse_observation_before_or_during_handoff() {
+    for start_observing in [false, true] {
+        let child = std::process::Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        let generation = 23;
+        let mut history = History {
+            child: Some(child),
+            origin: Some(7),
+            generation,
+            target: Some(HistoryTarget {
+                pid: 7,
+                window: HistoryWindow::WindowServer(12),
+                field: None,
+                document: None,
+            }),
+            ..History::default()
+        };
+        history
+            .request_paste(
+                child_pid,
+                HistoryPasteRequest::Prepare {
+                    generation,
+                    version: 17,
+                },
+                42,
+                || start_observing,
+            )
+            .unwrap();
+
+        let mut expected = Vec::new();
+        if start_observing {
+            assert!(history.pending.is_some());
+            expected.extend(HISTORY_PASTE_PREPARED.to_le_bytes());
+            expected.extend(generation.to_le_bytes());
+        } else {
+            assert!(history.pending.is_none());
+        }
+
+        // With the tap disabled, an unobserved click would leave the revision
+        // unchanged. A window-only target must still never get a paste.
+        history
+            .request_paste(
+                child_pid,
+                HistoryPasteRequest::Activated { generation },
+                42,
+                || false,
+            )
+            .unwrap();
+        assert!(history.pending.is_none());
+        expected.extend(HISTORY_PASTE_COPIED_ONLY.to_le_bytes());
+        expected.extend(generation.to_le_bytes());
+
+        let mut child = history.child.take().unwrap();
+        drop(child.stdin.take());
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success());
+        assert_eq!(result.stdout, expected);
+    }
+}
+
+#[cfg(all(test, feature = "gui"))]
+#[test]
+fn a_verified_field_can_still_receive_paste_without_mouse_observation() {
+    let target = HistoryTarget {
+        pid: 7,
+        window: HistoryWindow::Accessible(12),
+        field: Some(13),
+        document: None,
+    };
+    assert!(target.can_paste(|| false));
+}
+
+#[cfg(all(test, feature = "gui"))]
+#[test]
 fn click_between_activation_and_delayed_child_reply_cancels_window_only_paste() {
     let child = std::process::Command::new("/bin/cat")
         .stdin(Stdio::piped())
@@ -725,6 +849,7 @@ fn click_between_activation_and_delayed_child_reply_cancels_window_only_paste() 
                 version: 17,
             },
             input.load(Ordering::Acquire),
+            || true,
         )
         .unwrap();
     assert!(!history.pending.as_ref().unwrap().activated);
@@ -738,6 +863,7 @@ fn click_between_activation_and_delayed_child_reply_cancels_window_only_paste() 
             child_pid,
             HistoryPasteRequest::Activated { generation },
             input.load(Ordering::Acquire),
+            || true,
         )
         .unwrap();
     let pending = history.pending.as_mut().unwrap();

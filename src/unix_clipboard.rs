@@ -588,8 +588,10 @@ pub use platform::{convert_clipboard, record, watch_wayland, wayland};
 pub(crate) const DISMISS_HISTORY: [u8; 8] = [255; 8];
 #[cfg(target_os = "macos")]
 pub(crate) const HISTORY_PASTE_REPLY: u32 = u32::MAX - 1;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 pub(crate) const HISTORY_PASTE_PREPARED: u32 = u32::MAX - 2;
+#[cfg(target_os = "macos")]
+pub(crate) const HISTORY_PASTE_COPIED_ONLY: u32 = u32::MAX - 3;
 
 #[cfg(target_os = "macos")]
 pub(crate) enum HistoryPasteRequest {
