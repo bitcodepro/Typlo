@@ -2,37 +2,52 @@ use crate::locale::text as tr;
 use crate::{
     capture::{self, MAX_POINTS, Point, Stroke, Tool},
     config::CaptureShape,
-    windows::{capture_selector, clipio, desktop, history::History},
 };
 use eframe::egui::{self, Color32, Pos2, Rect, TextureHandle, Vec2};
 use image::RgbaImage;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     collections::HashMap,
     io,
-    os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
+    process::{Child, Command},
     sync::Arc,
+    time::Duration,
 };
-use windows_sys::Win32::{
-    Foundation::HWND,
-    Graphics::Dwm::DwmFlush,
-    System::Threading::{AttachThreadInput, GetCurrentThreadId},
-    UI::{
-        Controls::Dialogs::{
-            CommDlgExtendedError, GetSaveFileNameW, OFN_EXPLORER, OFN_NOCHANGEDIR,
-            OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
-        },
-        WindowsAndMessaging::{
-            GetForegroundWindow, GetWindowThreadProcessId, MB_ICONINFORMATION, MessageBoxW,
-            SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindow,
-        },
-    },
-};
+
+#[cfg(target_os = "macos")]
+#[path = "capture_view/macos.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "capture_view/windows.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+pub use platform::open_clipboard_images;
+use platform::{History, OriginalClip, Window, load_history_image};
+
+fn open_history(profile: &Path) -> io::Result<History> {
+    #[cfg(all(test, target_os = "macos"))]
+    return History::open_test(profile);
+    #[cfg(not(all(test, target_os = "macos")))]
+    History::open(profile)
+}
 
 type AppResult = Result<(), Box<dyn std::error::Error>>;
 
-pub fn run_capture(profile: PathBuf, destination: &str, shape: CaptureShape) -> AppResult {
+pub const CAPTURE_CANCELED: i32 = 2;
+pub const RETAKE_PROBE_ARG: &str = "--retake-probe";
+
+#[derive(Clone, Copy)]
+pub enum CaptureSource {
+    Desktop,
+    CachedProbe,
+}
+
+pub fn run_capture(
+    profile: PathBuf,
+    destination: &str,
+    shape: CaptureShape,
+    source: CaptureSource,
+) -> io::Result<bool> {
     let to_file = match destination {
         "file" => true,
         "clipboard" => false,
@@ -40,52 +55,69 @@ pub fn run_capture(profile: PathBuf, destination: &str, shape: CaptureShape) -> 
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Unknown screenshot destination",
-            )
-            .into());
+            ));
         }
     };
-    let Some(selection) = capture_selector::select(shape)? else {
-        return Ok(());
+    let image = match source {
+        CaptureSource::Desktop => platform::select_capture(shape)?,
+        // An inactive Windows test desktop cannot capture screen pixels.
+        CaptureSource::CachedProbe => Some(capture::load_last(&profile)?),
     };
-    // Wait for the compositor to remove the outline before reading the screen.
-    unsafe { DwmFlush() };
-    let desktop = desktop::capture(selection.bounds())?;
-    let image = if selection.shape == CaptureShape::Free {
-        let points: Vec<_> = selection
-            .points
-            .iter()
-            .map(|point| Point {
-                x: point.x.saturating_sub(desktop.x) as f32,
-                y: point.y.saturating_sub(desktop.y) as f32,
-            })
-            .collect();
-        capture::crop(&desktop.image, &points, true)?
-    } else {
-        desktop.image
+    let Some(image) = image else {
+        return Ok(false);
     };
-    capture::remember(&image, &profile)?;
-    if to_file {
-        if let Some(path) = save_path(std::ptr::null_mut())? {
-            capture::write_jpeg(&image, &path)?;
-        }
+    let export = if to_file {
+        let Some(path) = platform::save_path(platform::NO_WINDOW)? else {
+            return Ok(false);
+        };
+        capture::write_jpeg(&image, &path)
     } else {
-        // Copying only fills the clipboard. The editor has its own shortcut.
-        clipio::publish_screenshot(&image, std::ptr::null_mut())?;
-    }
-    Ok(())
+        platform::publish_image(platform::NO_WINDOW, &image)
+    };
+    finish_capture(&profile, &image, export)
 }
 
-pub fn run_editor(profile: &Path, for_save: bool) -> AppResult {
-    let image = capture::load_last(profile)?;
+fn finish_capture(profile: &Path, image: &RgbaImage, export: io::Result<()>) -> io::Result<bool> {
+    export?;
+    if let Err(error) = capture::remember(image, profile) {
+        crate::runtime_log::write(
+            "WARN",
+            format_args!("Could not cache the exported screenshot for editing: {error}"),
+        );
+    }
+    Ok(true)
+}
+
+pub fn run_editor(profile: &Path, for_save: bool, source: CaptureSource) -> AppResult {
+    let image = capture::load_last(profile);
+    #[cfg(target_os = "macos")]
+    let image = image.or_else(|error| {
+        if error.kind() != io::ErrorKind::NotFound {
+            return Err(error);
+        }
+        if let Some(path) = crate::macos::latest_saved_screenshot()? {
+            return crate::unix_history_view::image(&std::fs::read(path)?);
+        }
+        Err(error)
+    });
+    let image = image?;
     let gallery = screenshot_gallery(profile, &image);
-    run_image_editor(profile, for_save, image, String::new(), gallery, true)
+    run_image_editor(
+        profile,
+        for_save,
+        image,
+        String::new(),
+        gallery,
+        true,
+        source,
+    )
 }
 
 /// The new screenshot first, then the images in clipboard history, so the
 /// arrows also browse earlier screenshots. The screenshot is usually already
 /// the newest history image (it was copied); that copy is left out.
 fn screenshot_gallery(profile: &Path, screenshot: &RgbaImage) -> Option<Gallery> {
-    let store = History::open(profile).ok()?;
+    let store = open_history(profile).ok()?;
     let mut ids = store.image_ids().ok()?;
     if let Some(&newest) = ids.first()
         && load_history_image(&store, newest).is_ok_and(|(image, _)| image == *screenshot)
@@ -101,12 +133,15 @@ fn screenshot_gallery(profile: &Path, screenshot: &RgbaImage) -> Option<Gallery>
         original: None,
         capture: Some(screenshot.clone()),
         annotations: HashMap::new(),
+        #[cfg(windows)]
         origin: None,
     })
 }
 
 pub fn run_clipboard_images(profile: &Path, origin: usize, selected: Option<i64>) -> AppResult {
-    let store = History::open(profile)?;
+    #[cfg(target_os = "macos")]
+    let _ = origin;
+    let store = open_history(profile)?;
     let ids = store.image_ids()?;
     let initial = if let Some(id) = selected {
         let position = ids.iter().position(|&entry| entry == id);
@@ -128,19 +163,10 @@ pub fn run_clipboard_images(profile: &Path, origin: usize, selected: Option<i64>
             "rust.clipboardImages.empty",
             "No viewable image found in clipboard history.",
         );
-        let message: Vec<_> = message.encode_utf16().chain([0]).collect();
-        let title: Vec<_> = "Typlo".encode_utf16().chain([0]).collect();
-        unsafe {
-            MessageBoxW(
-                std::ptr::null_mut(),
-                message.as_ptr(),
-                title.as_ptr(),
-                MB_ICONINFORMATION,
-            );
-        }
+        platform::notify(message);
         return Ok(());
     };
-    let caption = original.editable_text();
+    let caption = platform::caption(&original);
     let gallery = Gallery {
         store,
         ids: ids.into_iter().map(Entry::History).collect(),
@@ -148,14 +174,18 @@ pub fn run_clipboard_images(profile: &Path, origin: usize, selected: Option<i64>
         original: Some(original),
         capture: None,
         annotations: HashMap::new(),
+        #[cfg(windows)]
         origin: (origin != 0).then_some(origin),
     };
-    run_image_editor(profile, false, image, caption, Some(gallery), false)
-}
-
-fn load_history_image(store: &History, id: i64) -> io::Result<(RgbaImage, clipio::Clip)> {
-    let clip = store.load(id)?.ok_or(io::ErrorKind::NotFound)?;
-    Ok((clip.image()?.into_rgba8(), clip))
+    run_image_editor(
+        profile,
+        false,
+        image,
+        caption,
+        Some(gallery),
+        false,
+        CaptureSource::Desktop,
+    )
 }
 
 fn run_image_editor(
@@ -165,6 +195,7 @@ fn run_image_editor(
     caption: String,
     gallery: Option<Gallery>,
     screenshot: bool,
+    capture_source: CaptureSource,
 ) -> AppResult {
     let appearance = crate::locale::load(profile);
     let title = if screenshot {
@@ -178,6 +209,13 @@ fn run_image_editor(
             .with_inner_size([1100., 760.])
             .with_min_inner_size([760., 520.]),
         centered: true,
+        #[cfg(target_os = "macos")]
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+            builder
+                .with_activation_policy(ActivationPolicy::Accessory)
+                .with_activate_ignoring_other_apps(true);
+        })),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
@@ -185,11 +223,8 @@ fn run_image_editor(
         &format!("Typlo — {title}"),
         options,
         Box::new(move |creation| {
-            if screenshot {
-                crate::windows::mark_screenshot_editor(hwnd(creation) as usize);
-            } else {
-                crate::windows::mark_clipboard_images(hwnd(creation) as usize);
-            }
+            #[cfg(windows)]
+            platform::mark_window(creation, screenshot);
             crate::appearance::configure(&creation.egui_ctx);
             crate::locale::theme(&creation.egui_ctx, appearance.ui_theme);
             crate::locale::fonts(&creation.egui_ctx, &appearance.ui_language);
@@ -197,6 +232,8 @@ fn run_image_editor(
                 texture: texture(&creation.egui_ctx, &image, "latest-screenshot"),
                 profile,
                 for_save,
+                capture_source,
+                retake: None,
                 gallery,
                 image,
                 caption,
@@ -245,15 +282,16 @@ struct Gallery {
     position: usize,
     /// The clip of the shown history image, copied as it was when nothing
     /// is drawn on it; `None` for the new screenshot.
-    original: Option<clipio::Clip>,
+    original: Option<OriginalClip>,
     /// The new screenshot, for [`Entry::Capture`].
     capture: Option<RgbaImage>,
     annotations: HashMap<Entry, (UndoHistory, usize)>,
+    #[cfg(windows)]
     origin: Option<usize>,
 }
 
 impl Gallery {
-    fn load(&self, entry: Entry) -> io::Result<(RgbaImage, Option<clipio::Clip>)> {
+    fn load(&self, entry: Entry) -> io::Result<(RgbaImage, Option<OriginalClip>)> {
         match entry {
             Entry::Capture => self
                 .capture
@@ -270,6 +308,8 @@ impl Gallery {
 struct Editor {
     profile: PathBuf,
     for_save: bool,
+    capture_source: CaptureSource,
+    retake: Option<Child>,
     gallery: Option<Gallery>,
     image: RgbaImage,
     caption: String,
@@ -322,10 +362,7 @@ impl Editor {
             gallery.position = position;
             self.texture = texture(context, &image, "clipboard-image");
             self.image = image;
-            self.caption = original
-                .as_ref()
-                .map(clipio::Clip::editable_text)
-                .unwrap_or_default();
+            self.caption = original.as_ref().map(platform::caption).unwrap_or_default();
             gallery.original = original;
             self.status.clear();
             self.view = View::default();
@@ -343,19 +380,18 @@ impl Editor {
         self.status = tr("paint.changed", "Changes ready · Copy or save to export.").into();
     }
 
-    fn original_for_copy(&self) -> Option<&clipio::Clip> {
+    fn original_for_copy(&self) -> Option<&OriginalClip> {
         self.gallery
             .as_ref()
             .filter(|_| self.history[self.index].is_empty())
             .and_then(|gallery| gallery.original.as_ref())
     }
 
-    fn copy(&self, window: HWND) -> io::Result<()> {
+    fn copy(&self, window: Window) -> io::Result<()> {
         if let Some(clip) = self.original_for_copy() {
-            clipio::publish(window, clip, false)?;
-            return Ok(());
+            return platform::publish_original(window, clip, &self.image);
         }
-        clipio::publish_screenshot(&self.rendered(), window)
+        platform::publish_image(window, &self.rendered())
     }
 
     fn rendered(&self) -> RgbaImage {
@@ -366,23 +402,77 @@ impl Editor {
         output
     }
 
-    fn retake(&self, window: HWND, shape: CaptureShape) -> io::Result<()> {
+    fn start_retake(
+        &mut self,
+        frame: &eframe::Frame,
+        context: &egui::Context,
+        shape: CaptureShape,
+    ) -> io::Result<()> {
+        let window = frame
+            .winit_window()
+            .ok_or_else(|| io::Error::other("Screenshot editor window unavailable"))?;
         let executable = std::env::current_exe()?;
-        unsafe {
-            ShowWindow(window, SW_HIDE);
-        }
-        let result = std::process::Command::new(executable)
+        window.set_visible(false);
+        let mut command = Command::new(executable);
+        command
             .arg("--capture")
             .arg(&self.profile)
             .arg(if self.for_save { "file" } else { "clipboard" })
             .arg(shape.arg())
-            .spawn();
-        if result.is_err() {
-            unsafe {
-                ShowWindow(window, SW_SHOW);
+            .arg("--report-cancel");
+        if matches!(self.capture_source, CaptureSource::CachedProbe) {
+            command.arg(RETAKE_PROBE_ARG);
+        }
+        let child = command
+            .spawn()
+            .inspect_err(|_| restore_editor_window(frame))?;
+        self.retake = Some(child);
+        context.request_repaint_after(Duration::from_millis(50));
+        Ok(())
+    }
+
+    fn complete_retake(
+        &mut self,
+        context: &egui::Context,
+        result: io::Result<bool>,
+        restore: impl FnOnce(),
+    ) {
+        match result {
+            Ok(true) => context.send_viewport_cmd(egui::ViewportCommand::Close),
+            result => {
+                if let Err(error) = result {
+                    self.status = error.to_string();
+                }
+                restore();
             }
         }
-        result.map(|_| ())
+    }
+}
+
+impl Drop for Editor {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.retake.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn restore_editor_window(frame: &eframe::Frame) {
+    if let Some(window) = frame.winit_window() {
+        window.set_visible(true);
+        window.focus_window();
+    }
+}
+
+fn retake_result(exit_code: Option<i32>) -> io::Result<bool> {
+    match exit_code {
+        Some(0) => Ok(true),
+        Some(CAPTURE_CANCELED) => Ok(false),
+        _ => Err(io::Error::other(tr(
+            "capture.failed",
+            "Could not capture the screen",
+        ))),
     }
 }
 
@@ -737,16 +827,11 @@ impl Editor {
                                         egui::Layout::left_to_right(egui::Align::Center),
                                         |ui| {
                                             if self.screenshot {
-                                                for (shape, label) in [
-                                                    (
-                                                        CaptureShape::Rectangle,
-                                                        tr("capture.rectangle", "Rectangle"),
-                                                    ),
-                                                    (
-                                                        CaptureShape::Free,
-                                                        tr("capture.freehand", "Freehand"),
-                                                    ),
-                                                ] {
+                                                for &shape in platform::CAPTURE_SHAPES {
+                                                    let label = match shape {
+                                                        CaptureShape::Rectangle => tr("capture.rectangle", "Rectangle"),
+                                                        CaptureShape::Free => tr("capture.freehand", "Freehand"),
+                                                    };
                                                     if ui
                                                         .small_button(label)
                                                         .on_hover_text(tr(
@@ -889,14 +974,38 @@ impl eframe::App for Editor {
         visuals.panel_fill.to_normalized_gamma_f32()
     }
 
+    fn logic(&mut self, context: &egui::Context, frame: &mut eframe::Frame) {
+        let Some(child) = &mut self.retake else {
+            return;
+        };
+        let result = match child.try_wait() {
+            Ok(Some(status)) => retake_result(status.code()),
+            Ok(None) => {
+                context.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(error)
+            }
+        };
+        self.retake = None;
+        self.complete_retake(context, result, || restore_editor_window(frame));
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         use egui::{Key, Modifiers};
+        if self.retake.is_some() {
+            return;
+        }
+        #[cfg(windows)]
         if let Some(origin) = self
             .gallery
             .as_mut()
             .and_then(|gallery| gallery.origin.take())
         {
-            focus_gallery(hwnd(frame), origin as HWND);
+            platform::focus_gallery(platform::window(frame), origin);
         }
         let context = ui.ctx().clone();
         let key = |modifiers, key| {
@@ -934,13 +1043,13 @@ impl eframe::App for Editor {
                 self.commit(Vec::new());
             }
             if copy_clicked || ctrl(Key::C) {
-                self.status = match self.copy(hwnd(frame)) {
+                self.status = match self.copy(platform::window(frame)) {
                     Ok(()) => tr("capture.copied", "Screenshot copied").into(),
                     Err(error) => error.to_string(),
                 };
             }
             if save_clicked || ctrl(Key::S) {
-                match save_path(hwnd(frame)).and_then(|path| {
+                match platform::save_path(platform::window(frame)).and_then(|path| {
                     path.map(|path| capture::write_jpeg(&self.rendered(), &path))
                         .transpose()
                 }) {
@@ -950,8 +1059,8 @@ impl eframe::App for Editor {
                 }
             }
             if let Some(shape) = retake {
-                match self.retake(hwnd(frame), shape) {
-                    Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                match self.start_retake(frame, &context, shape) {
+                    Ok(()) => return,
                     Err(error) => self.status = error.to_string(),
                 }
             }
@@ -1086,24 +1195,6 @@ impl View {
     }
 }
 
-fn focus_gallery(viewer: HWND, origin: HWND) {
-    unsafe {
-        if GetForegroundWindow() != origin || SetForegroundWindow(viewer) != 0 {
-            return;
-        }
-        let thread = GetCurrentThreadId();
-        let origin_thread = GetWindowThreadProcessId(origin, std::ptr::null_mut());
-        if origin_thread == 0 || AttachThreadInput(thread, origin_thread, 1) == 0 {
-            return;
-        }
-        // Avoid taking focus if the user switched apps while the viewer was opening.
-        if GetForegroundWindow() == origin {
-            SetForegroundWindow(viewer);
-        }
-        AttachThreadInput(thread, origin_thread, 0);
-    }
-}
-
 fn add_point(points: &mut Vec<Point>, point: Point, two: bool) {
     if (two && points.len() == 2) || points.len() == MAX_POINTS {
         if let Some(last) = points.last_mut() {
@@ -1157,47 +1248,43 @@ fn from_pixel(point: Point, rect: Rect, image: &RgbaImage) -> Pos2 {
     )
 }
 
-fn hwnd(frame: &impl HasWindowHandle) -> HWND {
-    match frame.window_handle().ok().map(|handle| handle.as_raw()) {
-        Some(RawWindowHandle::Win32(handle)) => handle.hwnd.get() as HWND,
-        _ => std::ptr::null_mut(),
-    }
-}
-
-fn save_path(owner: HWND) -> io::Result<Option<PathBuf>> {
-    let filter: Vec<_> = "JPEG\0*.jpg;*.jpeg\0\0".encode_utf16().collect();
-    let extension: Vec<_> = "jpg\0".encode_utf16().collect();
-    let mut path = vec![0u16; 32768];
-    for (slot, unit) in path.iter_mut().zip("Typlo.jpg".encode_utf16()) {
-        *slot = unit;
-    }
-    let mut dialog = OPENFILENAMEW {
-        lStructSize: size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: owner,
-        lpstrFilter: filter.as_ptr(),
-        nFilterIndex: 1,
-        lpstrFile: path.as_mut_ptr(),
-        nMaxFile: path.len() as u32,
-        lpstrDefExt: extension.as_ptr(),
-        Flags: OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST,
-        ..Default::default()
-    };
-    if unsafe { GetSaveFileNameW(&mut dialog) } == 0 {
-        let error = unsafe { CommDlgExtendedError() };
-        return if error == 0 {
-            Ok(None)
-        } else {
-            Err(io::Error::other(format!("Save dialog failed ({error:#x})")))
-        };
-    }
-    let end = path
-        .iter()
-        .position(|&unit| unit == 0)
-        .unwrap_or(path.len());
-    Ok(Some(std::ffi::OsString::from_wide(&path[..end]).into()))
-}
-
 #[cfg(test)]
+mod capture_export_tests {
+    use super::*;
+
+    #[test]
+    fn jpeg_export_succeeds_when_the_cache_cannot_be_written() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().join("unavailable-profile");
+        // A file in place of the profile makes the cache write fail on both platforms.
+        std::fs::write(&profile, b"").unwrap();
+        let image = RgbaImage::from_pixel(3, 2, image::Rgba([10, 40, 99, 255]));
+        assert!(capture::remember(&image, &profile).is_err());
+
+        let jpeg = directory.path().join("screenshot.jpg");
+        assert!(finish_capture(&profile, &image, capture::write_jpeg(&image, &jpeg)).unwrap());
+        assert_eq!(image::open(jpeg).unwrap().into_rgba8().dimensions(), (3, 2));
+    }
+
+    #[test]
+    fn failed_export_keeps_the_previous_screenshot_available_for_editing() {
+        let profile = tempfile::tempdir().unwrap();
+        let previous = RgbaImage::from_pixel(2, 1, image::Rgba([44, 55, 66, 255]));
+        capture::remember(&previous, profile.path()).unwrap();
+        let image = RgbaImage::from_pixel(1, 2, image::Rgba([11, 22, 33, 255]));
+        let missing_parent = profile.path().join("missing").join("screenshot.jpg");
+
+        let result = finish_capture(
+            profile.path(),
+            &image,
+            capture::write_jpeg(&image, &missing_parent),
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(capture::load_last(profile.path()).unwrap(), previous);
+    }
+}
+
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use crate::windows::history::Limits;
@@ -1213,7 +1300,7 @@ mod tests {
                 .chain([0])
                 .flat_map(u16::to_le_bytes)
                 .collect();
-            serde_json::from_value::<clipio::Clip>(serde_json::json!({
+            serde_json::from_value::<OriginalClip>(serde_json::json!({
                 "kind": "Image",
                 "formats": [["Png", png.into_inner()], ["Text", caption]]
             }))
@@ -1237,6 +1324,8 @@ mod tests {
         let mut editor = Editor {
             profile: profile.path().to_owned(),
             for_save: false,
+            capture_source: CaptureSource::Desktop,
+            retake: None,
             gallery: Some(Gallery {
                 store,
                 ids: ids.into_iter().map(Entry::History).collect(),
@@ -1244,6 +1333,7 @@ mod tests {
                 original: Some(original),
                 capture: None,
                 annotations: HashMap::new(),
+                #[cfg(windows)]
                 origin: None,
             }),
             texture: texture(&context, &image, "test"),
@@ -1342,29 +1432,42 @@ mod gallery_arrow_tests {
 #[cfg(test)]
 mod width_field_tests {
     use super::*;
+    #[cfg(windows)]
     use crate::windows::history::Limits;
 
     fn gallery_editor(profile: &Path, context: &egui::Context) -> Editor {
-        let mut writer = History::open(profile).unwrap();
+        let mut writer = open_history(profile).unwrap();
+        #[cfg(windows)]
         let limits = Limits::from_config(&crate::config::Config::default());
         for color in [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]] {
             let mut png = io::Cursor::new(Vec::new());
             RgbaImage::from_pixel(2, 2, image::Rgba(color))
                 .write_to(&mut png, image::ImageFormat::Png)
                 .unwrap();
-            let clip = serde_json::from_value::<clipio::Clip>(serde_json::json!({
+            #[cfg(windows)]
+            let clip = serde_json::from_value::<OriginalClip>(serde_json::json!({
                 "kind": "Image",
                 "formats": [["Png", png.into_inner()]]
             }))
             .unwrap();
+            #[cfg(windows)]
             writer.store(&clip, limits).unwrap();
+            #[cfg(target_os = "macos")]
+            writer
+                .store(
+                    &OriginalClip::Image(png.into_inner()),
+                    &crate::config::Config::default(),
+                )
+                .unwrap();
         }
-        let store = History::open(profile).unwrap();
+        let store = open_history(profile).unwrap();
         let ids = store.image_ids().unwrap();
         let (image, original) = load_history_image(&store, ids[1]).unwrap();
         Editor {
             profile: profile.to_owned(),
             for_save: false,
+            capture_source: CaptureSource::Desktop,
+            retake: None,
             gallery: Some(Gallery {
                 store,
                 ids: ids.into_iter().map(Entry::History).collect(),
@@ -1372,6 +1475,7 @@ mod width_field_tests {
                 original: Some(original),
                 capture: None,
                 annotations: HashMap::new(),
+                #[cfg(windows)]
                 origin: None,
             }),
             texture: texture(context, &image, "test"),
@@ -1388,6 +1492,46 @@ mod width_field_tests {
             view: View::default(),
             screenshot: false,
         }
+    }
+
+    #[test]
+    fn canceled_retake_restores_editor_with_its_annotations() {
+        let profile = tempfile::tempdir().unwrap();
+        let context = egui::Context::default();
+        let mut editor = gallery_editor(profile.path(), &context);
+        let original = editor.image.clone();
+        editor.commit(vec![Arc::new(Stroke {
+            tool: Tool::Pen,
+            color: [21, 50, 79],
+            width: 2.,
+            points: vec![Point { x: 0., y: 0. }],
+        })]);
+        let rendered = editor.rendered();
+        assert_ne!(rendered, original);
+
+        for exit in [Some(CAPTURE_CANCELED), Some(1), None] {
+            let mut restored = false;
+            let output = context.run_ui(egui::RawInput::default(), |_| {
+                editor.complete_retake(&context, retake_result(exit), || restored = true);
+            });
+            let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+            assert!(restored);
+            assert!(!commands.contains(&egui::ViewportCommand::Close));
+            assert_eq!(editor.rendered(), rendered);
+            assert_eq!(editor.image, original);
+            assert_eq!(editor.index, 1);
+        }
+
+        let output = context.run_ui(egui::RawInput::default(), |_| {
+            editor.complete_retake(&context, retake_result(Some(0)), || {
+                panic!("a completed capture must close the editor")
+            });
+        });
+        assert!(
+            output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::Close)
+        );
     }
 
     fn key(key: egui::Key) -> egui::Event {

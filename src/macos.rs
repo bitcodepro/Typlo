@@ -7,7 +7,7 @@ use std::{
     ffi::c_void,
     io,
     ops::Range,
-    path::Path,
+    path::{Path, PathBuf},
     ptr::{self, NonNull},
     sync::{
         Arc, LazyLock, Mutex,
@@ -799,6 +799,38 @@ pub(crate) fn frontmost_process() -> io::Result<String> {
         .frontmostApplication()
         .ok_or_else(|| io::Error::other("No foreground application"))?;
     process_name(app.processIdentifier())
+}
+
+pub(crate) fn saved_screenshot_folder() -> io::Result<PathBuf> {
+    std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Pictures").join("Typlo"))
+        .ok_or_else(|| io::Error::other("Home directory unavailable"))
+}
+
+pub(crate) fn latest_saved_screenshot() -> io::Result<Option<PathBuf>> {
+    let entries = match std::fs::read_dir(saved_screenshot_folder()?) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut latest = None;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if entry.file_type()?.is_file()
+            && name.to_str().is_some_and(|name| {
+                name.strip_prefix("Typlo-")
+                    .and_then(|name| name.strip_suffix(".jpg"))
+                    .is_some_and(|stamp| {
+                        stamp.len() == 32 && stamp.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+            })
+            && latest.as_ref().is_none_or(|(previous, _)| &name > previous)
+        {
+            latest = Some((name, entry.path()));
+        }
+    }
+    Ok(latest.map(|(_, path)| path))
 }
 
 pub(crate) fn history_origin() -> Option<[u32; 2]> {

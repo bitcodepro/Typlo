@@ -122,11 +122,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     #[cfg(target_os = "macos")]
-    if let Some(mode @ ("--clipboard-images" | "--snippet-menu")) =
-        mode.as_deref().and_then(std::ffi::OsStr::to_str)
-    {
+    if mode.as_deref().is_some_and(|mode| mode == "--snippet-menu") {
         let profile = ui_profile(args.next())?;
-        return typlo_rust::mac_popups::run(profile, mode);
+        return typlo_rust::mac_popups::run_snippets(profile);
     }
     #[cfg(windows)]
     if let Some(mode) = mode.as_deref() {
@@ -154,6 +152,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let anchor = coordinate().zip(coordinate()).map(|(x, y)| [x, y]);
             return typlo_rust::history_view::run(profile, origin, anchor);
         }
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Some(mode) = mode.as_deref() {
+        use typlo_rust::capture_view::{CaptureSource, RETAKE_PROBE_ARG};
+        let capture_source = |argument: Option<std::ffi::OsString>| {
+            if cfg!(windows) && argument.is_some_and(|arg| arg == RETAKE_PROBE_ARG) {
+                CaptureSource::CachedProbe
+            } else {
+                CaptureSource::Desktop
+            }
+        };
         if mode == "--capture" {
             let profile = ui_profile(args.next())?;
             let destination = args.next().unwrap_or_default();
@@ -162,11 +171,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 config::CaptureShape::Rectangle
             };
-            return typlo_rust::capture_view::run_capture(
+            let report_cancel = args.next().is_some_and(|arg| arg == "--report-cancel");
+            let source = if report_cancel {
+                capture_source(args.next())
+            } else {
+                CaptureSource::Desktop
+            };
+            if !typlo_rust::capture_view::run_capture(
                 profile,
                 &destination.to_string_lossy(),
                 shape,
-            );
+                source,
+            )? && report_cancel
+            {
+                std::process::exit(typlo_rust::capture_view::CAPTURE_CANCELED);
+            }
+            return Ok(());
         }
         if mode == "--clipboard-images" {
             let profile = ui_profile(args.next())?;
@@ -184,7 +204,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if mode == "--screenshot-editor" {
             let profile = ui_profile(args.next())?;
             let for_save = args.next().is_some_and(|arg| arg == "file");
-            return typlo_rust::capture_view::run_editor(&profile, for_save);
+            return typlo_rust::capture_view::run_editor(
+                &profile,
+                for_save,
+                capture_source(args.next()),
+            );
         }
     }
     if mode
@@ -298,7 +322,7 @@ enum SettingsTab {
     #[cfg(windows)]
     Computers,
     Snippets,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     Capture,
     Dictionary,
     Backup,
@@ -316,7 +340,7 @@ impl SettingsTab {
         Self::Applications,
         Self::Clipboard,
         Self::Snippets,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         Self::Capture,
         #[cfg(windows)]
         Self::Computers,
@@ -336,7 +360,7 @@ impl SettingsTab {
             #[cfg(windows)]
             Self::Computers => tr("rust.tabs.computers", "Computers"),
             Self::Snippets => tr("rust.tabs.snippets", "Snippets"),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             Self::Capture => tr("rust.tabs.capture", "Screenshots"),
             Self::Dictionary => tr("rust.tabs.dictionary", "Dictionary"),
             Self::Backup => tr("rust.tabs.backup", "Backup"),
@@ -356,7 +380,7 @@ impl SettingsTab {
             #[cfg(windows)]
             Self::Computers => "\u{1F5A7}",
             Self::Snippets => "\u{2702}",
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             Self::Capture => "\u{1F4F7}",
             Self::Dictionary => "\u{1F4D6}",
             Self::Backup => "\u{1F4BE}",
@@ -373,7 +397,9 @@ impl SettingsTab {
             Self::Dictionary => NavGroup::Typing,
             Self::Clipboard | Self::Snippets => NavGroup::Clipboard,
             #[cfg(windows)]
-            Self::Computers | Self::Capture => NavGroup::Clipboard,
+            Self::Computers => NavGroup::Clipboard,
+            #[cfg(any(windows, target_os = "macos"))]
+            Self::Capture => NavGroup::Clipboard,
             Self::Backup | Self::Log => NavGroup::Data,
             #[cfg(windows)]
             Self::Diagnostics => NavGroup::Data,
@@ -411,7 +437,7 @@ impl SettingsTab {
                 "rust.nav.snippetsHint",
                 "Ready-made text you insert from the snippet menu.",
             ),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             Self::Capture => tr(
                 "rust.nav.captureHint",
                 "Capture an area of the screen, then copy, save or edit it.",
@@ -921,7 +947,7 @@ impl Workspace {
                 self.lan_clipboard.show(ui, &self.profile);
             }
             SettingsTab::Snippets => self.snippets(ui),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             SettingsTab::Capture => self.screenshots(ui),
             SettingsTab::Dictionary => {
                 immediate_hint(ui);
@@ -1486,6 +1512,9 @@ impl Workspace {
                 tr("rust.shortcuts.wheel", "Mouse wheel"),
                 tr("rust.shortcuts.brushAdjust", "Adjust brush thickness"),
             );
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        {
             heading(ui, tr("paint.openLatest", "Screenshot editor"));
             for (keys, action) in [
                 ("Ctrl+C", tr("capture.copy", "Copy screenshot")),
@@ -1523,37 +1552,39 @@ impl Workspace {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn screenshots(&mut self, ui: &mut Ui) {
         heading(ui, tr("capture.title", "Screenshots"));
         hint(
             ui,
             tr("capture.settingsHint", "Select an area to copy or save."),
         );
-        let shape = |value| match value {
-            config::CaptureShape::Rectangle => tr("rust.capture.rectangle", "Rectangle"),
-            config::CaptureShape::Free => tr("rust.capture.free", "Freehand"),
-        };
-        ui.label(tr("capture.shape", "Selection shape"));
-        egui::ComboBox::from_id_salt("capture-shape")
-            .width(ui.available_width())
-            .selected_text(shape(self.settings.capture_shape))
-            .show_ui(ui, |ui| {
-                for value in [config::CaptureShape::Rectangle, config::CaptureShape::Free] {
-                    ui.selectable_value(&mut self.settings.capture_shape, value, shape(value));
-                }
-            });
+        #[cfg(windows)]
+        {
+            let shape = |value| match value {
+                config::CaptureShape::Rectangle => tr("rust.capture.rectangle", "Rectangle"),
+                config::CaptureShape::Free => tr("rust.capture.free", "Freehand"),
+            };
+            ui.label(tr("capture.shape", "Selection shape"));
+            egui::ComboBox::from_id_salt("capture-shape")
+                .width(ui.available_width())
+                .selected_text(shape(self.settings.capture_shape))
+                .show_ui(ui, |ui| {
+                    for value in [config::CaptureShape::Rectangle, config::CaptureShape::Free] {
+                        ui.selectable_value(&mut self.settings.capture_shape, value, shape(value));
+                    }
+                });
+        }
         ui.horizontal(|ui| {
             for (label, mode) in [
                 (tr("capture.copy", "Copy screenshot"), "clipboard"),
                 (tr("capture.save", "Save screenshot"), "file"),
             ] {
                 if ui.button(label).clicked() {
-                    let shape = if self.settings.capture_shape == config::CaptureShape::Free {
-                        "free"
-                    } else {
-                        "rectangle"
-                    };
+                    #[cfg(windows)]
+                    let shape = self.settings.capture_shape.arg();
+                    #[cfg(target_os = "macos")]
+                    let shape = config::CaptureShape::Rectangle.arg();
                     if let Err(error) = std::env::current_exe().and_then(|exe| {
                         std::process::Command::new(exe)
                             .arg("--capture")
@@ -1700,7 +1731,7 @@ impl Workspace {
                             .and_then(|store| store.clear_unpinned(&self.profile));
                         #[cfg(any(target_os = "linux", target_os = "macos"))]
                         let result = typlo_rust::unix_history::History::open(&self.profile)
-                            .and_then(|store| store.clear_unpinned());
+                            .and_then(|store| store.clear_unpinned(&self.profile));
                         match result {
                             Ok(()) => {
                                 self.history_status = HistoryStatus::default();

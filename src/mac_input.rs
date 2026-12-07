@@ -835,17 +835,35 @@ fn confirm_keyboard_startup(
     ready.map_or(Ok(()), |path| std::fs::write(path, b"ready"))
 }
 
-fn screenshot(action: Action) -> io::Result<std::process::Child> {
+#[cfg(feature = "gui")]
+fn screenshot(profile: &Path, action: Action) -> io::Result<std::process::Child> {
+    let mut command = std::process::Command::new(crate::jobs::gui()?);
+    if action == Action::CaptureEdit {
+        command.arg("--screenshot-editor").arg(profile);
+    } else {
+        command
+            .arg("--capture")
+            .arg(profile)
+            .arg(if action == Action::CaptureFile {
+                "file"
+            } else {
+                "clipboard"
+            })
+            .arg(config::CaptureShape::Rectangle.arg());
+    }
+    command.spawn()
+}
+
+#[cfg(not(feature = "gui"))]
+fn screenshot(_: &Path, action: Action) -> io::Result<std::process::Child> {
     use std::process::Command;
     if action == Action::CaptureCopy {
         return Command::new("/usr/sbin/screencapture")
             .args(["-i", "-c"])
             .spawn();
     }
-    let home =
-        std::env::var_os("HOME").ok_or_else(|| io::Error::other("Home directory unavailable"))?;
-    let folder = PathBuf::from(home).join("Pictures").join("Typlo");
     if action == Action::CaptureFile {
+        let folder = super::saved_screenshot_folder()?;
         std::fs::create_dir_all(&folder)?;
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -856,25 +874,7 @@ fn screenshot(action: Action) -> io::Result<std::process::Child> {
             .arg(folder.join(format!("Typlo-{timestamp:032}.jpg")))
             .spawn()
     } else {
-        let mut latest = None;
-        for entry in std::fs::read_dir(folder)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if entry.file_type()?.is_file()
-                && name.to_str().is_some_and(|name| {
-                    name.strip_prefix("Typlo-")
-                        .and_then(|name| name.strip_suffix(".jpg"))
-                        .is_some_and(|timestamp| {
-                            timestamp.len() == 32
-                                && timestamp.bytes().all(|byte| byte.is_ascii_digit())
-                        })
-                })
-                && latest.as_ref().is_none_or(|(previous, _)| &name > previous)
-            {
-                latest = Some((name, entry.path()));
-            }
-        }
-        let (_, path) = latest
+        let path = super::latest_saved_screenshot()?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No Typlo screenshot saved"))?;
         Command::new("/usr/bin/open")
             .args(["-a", "Preview"])
@@ -1134,7 +1134,7 @@ fn process(
                 ) = command
                 {
                     if capture.is_none() {
-                        match screenshot(action) {
+                        match screenshot(&profile, action) {
                             Ok(child) => capture = Some(child),
                             Err(error) => crate::runtime_error!("Typlo screenshot: {error}"),
                         }
@@ -1150,12 +1150,7 @@ fn process(
                 #[cfg(feature = "gui")]
                 if matches!(command, Operation::Command(Action::ClipboardImages)) {
                     if images.is_none() {
-                        match crate::jobs::gui().and_then(|path| {
-                            std::process::Command::new(path)
-                                .arg("--clipboard-images")
-                                .arg(&profile)
-                                .spawn()
-                        }) {
+                        match crate::capture_view::open_clipboard_images(&profile, None) {
                             Ok(child) => images = Some(child),
                             Err(error) => crate::runtime_error!("Typlo clipboard images: {error}"),
                         }
