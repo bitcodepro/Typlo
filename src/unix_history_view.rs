@@ -314,6 +314,50 @@ pub fn run(profile: PathBuf, origin: Option<[u32; 2]>) -> Result<(), Box<dyn std
     Ok(())
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn mac_history_closes_only_after_paste_succeeds() {
+    let profile = tempfile::tempdir().unwrap();
+    let (_send, commands) = mpsc::channel();
+    let store = History::open_test(profile.path()).unwrap();
+    let mut history = View {
+        profile: profile.path().into(),
+        store,
+        commands,
+        origin: Some([1, 2]),
+        paste_result: Some(1),
+        focus_seen: true,
+        move_up: false,
+        entries: Vec::new(),
+        viewer: None,
+        selected: 0,
+        focus_search: false,
+        search: None,
+        thumbnails: HashMap::new(),
+        thumbnail_order: VecDeque::new(),
+        thumbnail_job: None,
+        query: String::new(),
+        page: 0,
+        refresh: false,
+        status: String::new(),
+    };
+    let ctx = egui::Context::default();
+    let has_close = |output: egui::FullOutput| {
+        output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::Close)
+    };
+    assert!(!has_close(ctx.run_ui(egui::RawInput::default(), |ui| {
+        history.finish_paste(Err(io::Error::other("test rejected paste")), ui.ctx());
+    })));
+    assert!(history.origin.is_some());
+    history.paste_result = Some(1);
+    assert!(has_close(ctx.run_ui(egui::RawInput::default(), |ui| {
+        history.finish_paste(Ok(()), ui.ctx());
+    })));
+    assert!(history.origin.is_none());
+}
+
 fn focus_history(ctx: &egui::Context) {
     #[cfg(target_os = "macos")]
     if let Some(main) = objc2::MainThreadMarker::new() {

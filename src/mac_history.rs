@@ -5,14 +5,15 @@ use super::{
     input, status,
 };
 use crate::unix_clipboard::{DISMISS_HISTORY, HISTORY_PASTE_REPLY, history_command};
-#[cfg(feature = "gui")]
-use std::time::Instant;
 use std::{
     io::{self, Read, Write},
     path::Path,
     process::{Child, Stdio},
+    sync::atomic::AtomicUsize,
     time::Duration,
 };
+#[cfg(feature = "gui")]
+use std::{sync::atomic::Ordering, time::Instant};
 
 #[derive(Default)]
 pub(super) struct History {
@@ -33,6 +34,7 @@ const PASTE_TIMEOUT: Duration = Duration::from_millis(1200);
 #[cfg(feature = "gui")]
 struct PendingPaste {
     version: isize,
+    input_revision: usize,
     next_check: Instant,
     deadline: Instant,
 }
@@ -137,6 +139,7 @@ impl History {
         child_pid: u32,
         generation: u32,
         version: isize,
+        input_revision: usize,
     ) -> io::Result<()> {
         if generation != self.generation
             || self
@@ -158,6 +161,7 @@ impl History {
                 let now = Instant::now();
                 self.pending = Some(PendingPaste {
                     version,
+                    input_revision,
                     next_check: now + PASTE_POLL_INTERVAL,
                     deadline: now + PASTE_TIMEOUT,
                 });
@@ -166,7 +170,7 @@ impl History {
         }
         #[cfg(not(feature = "gui"))]
         {
-            let _ = version;
+            let _ = (version, input_revision);
             self.reply_to_paste(Err(io::ErrorKind::Unsupported.into()))
         }
     }
@@ -179,15 +183,21 @@ impl History {
         None
     }
 
-    pub fn poll_paste(&mut self, editor: &AxEditor) -> io::Result<()> {
+    pub fn poll_paste(
+        &mut self,
+        editor: &AxEditor,
+        input_revision: &AtomicUsize,
+    ) -> io::Result<()> {
         #[cfg(not(feature = "gui"))]
-        let _ = editor;
+        let _ = (editor, input_revision);
         #[cfg(feature = "gui")]
         if let Some(pending) = &mut self.pending {
             let now = Instant::now();
             if now >= pending.next_check {
                 let result = match (self.child.as_mut(), self.target.as_ref()) {
-                    (Some(child), Some(target)) => pending.poll(now, editor, child, target),
+                    (Some(child), Some(target)) => {
+                        pending.poll(now, editor, child, target, input_revision)
+                    }
                     _ => Some(Err(io::ErrorKind::Interrupted.into())),
                 };
                 if let Some(result) = result {
@@ -386,14 +396,17 @@ impl PendingPaste {
         editor: &AxEditor,
         child: &mut Child,
         original: &HistoryTarget,
+        input_revision: &AtomicUsize,
     ) -> Option<io::Result<()>> {
         match child.try_wait() {
             Ok(None) => {}
             Ok(Some(_)) => return Some(Err(io::ErrorKind::Interrupted.into())),
             Err(error) => return Some(Err(error)),
         }
+        let expected_input = self.input_revision;
         self.poll_when_ready(
             now,
+            || input_revision.load(Ordering::Acquire) == expected_input,
             || {
                 if !input::paste_modifiers_released() || !app_is_frontmost(original.pid) {
                     return Ok(false);
@@ -417,14 +430,19 @@ impl PendingPaste {
     fn poll_when_ready(
         &mut self,
         now: Instant,
+        input_is_current: impl Fn() -> bool,
         ready: impl FnOnce() -> io::Result<bool>,
         paste: impl FnOnce(isize) -> io::Result<()>,
     ) -> Option<io::Result<()>> {
         if now >= self.deadline {
             return Some(Err(io::ErrorKind::TimedOut.into()));
         }
+        if !input_is_current() {
+            return Some(Err(crate::edit::paste_origin_changed()));
+        }
         match ready() {
-            Ok(true) => Some(paste(self.version)),
+            Ok(true) if input_is_current() => Some(paste(self.version)),
+            Ok(true) => Some(Err(crate::edit::paste_origin_changed())),
             Ok(false) => {
                 self.next_check = self.deadline.min(now + PASTE_POLL_INTERVAL);
                 None
@@ -541,12 +559,18 @@ fn pending_paste_yields_until_ready_or_timed_out() {
     let now = Instant::now();
     let mut pending = PendingPaste {
         version: 17,
+        input_revision: 42,
         next_check: now,
         deadline: now + PASTE_TIMEOUT,
     };
     assert!(
         pending
-            .poll_when_ready(now, || Ok(false), |_| panic!("paste must wait for focus"))
+            .poll_when_ready(
+                now,
+                || true,
+                || Ok(false),
+                |_| panic!("paste must wait for focus")
+            )
             .is_none()
     );
     assert_eq!(pending.next_check, now + PASTE_POLL_INTERVAL);
@@ -554,6 +578,7 @@ fn pending_paste_yields_until_ready_or_timed_out() {
         pending
             .poll_when_ready(
                 pending.next_check,
+                || true,
                 || Err(crate::edit::paste_origin_changed()),
                 |_| panic!("paste must never run in a different field"),
             )
@@ -564,6 +589,7 @@ fn pending_paste_yields_until_ready_or_timed_out() {
         pending
             .poll_when_ready(
                 pending.next_check,
+                || true,
                 || Ok(true),
                 |version| {
                     assert_eq!(version, 17);
@@ -577,6 +603,7 @@ fn pending_paste_yields_until_ready_or_timed_out() {
         pending
             .poll_when_ready(
                 now + PASTE_TIMEOUT,
+                || panic!("expired request must not check input"),
                 || Ok(true),
                 |_| panic!("paste expired")
             )
@@ -584,6 +611,33 @@ fn pending_paste_yields_until_ready_or_timed_out() {
             .unwrap_err()
             .kind(),
         io::ErrorKind::TimedOut
+    );
+}
+
+#[cfg(all(test, feature = "gui"))]
+#[test]
+fn pending_paste_never_dispatches_after_input_changes_during_focus_verification() {
+    let now = Instant::now();
+    let mut pending = PendingPaste {
+        version: 17,
+        input_revision: 42,
+        next_check: now,
+        deadline: now + PASTE_TIMEOUT,
+    };
+    let unchanged = std::cell::Cell::new(true);
+    assert!(
+        pending
+            .poll_when_ready(
+                now,
+                || unchanged.get(),
+                || {
+                    unchanged.set(false);
+                    Ok(true)
+                },
+                |_| panic!("paste must not run after a new click or keypress"),
+            )
+            .unwrap()
+            .is_err()
     );
 }
 
@@ -601,6 +655,7 @@ fn escape_cancels_a_waiting_paste_even_if_the_original_app_is_not_focused() {
         child: Some(child),
         pending: Some(PendingPaste {
             version: 17,
+            input_revision: 42,
             next_check: now + PASTE_POLL_INTERVAL,
             deadline: now + PASTE_TIMEOUT,
         }),

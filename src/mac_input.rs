@@ -436,6 +436,7 @@ enum Message {
         child: u32,
         generation: u32,
         version: isize,
+        input_revision: usize,
     },
     Command(Operation, usize, Instant),
     Key(Input, i32, usize),
@@ -902,11 +903,13 @@ fn process(
     let mut last_check = Instant::now();
     let mut editor = AxEditor::new()?;
     let mut history = super::history::History::default();
+    let paste_revision = Arc::clone(&revision);
     let request_paste = move |child, generation, version| {
         let _ = history_sender.send(Message::PasteHistory {
             child,
             generation,
             version,
+            input_revision: paste_revision.load(Ordering::Acquire),
         });
     };
     let mut keyboard = Keyboard::load()?;
@@ -1083,8 +1086,11 @@ fn process(
                 child,
                 generation,
                 version,
+                input_revision,
             }) => {
-                if let Err(error) = history.request_paste(child, generation, version) {
+                if let Err(error) =
+                    history.request_paste(child, generation, version, input_revision)
+                {
                     crate::runtime_error!("Typlo clipboard reply: {error}");
                 }
             }
@@ -1282,7 +1288,7 @@ fn process(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        if let Err(error) = history.poll_paste(&editor) {
+        if let Err(error) = history.poll_paste(&editor, &revision) {
             crate::runtime_error!("Typlo clipboard reply: {error}");
         }
         if let Some((pid, sequence, time)) = automatic
