@@ -34,8 +34,20 @@ fn open_history(profile: &Path) -> io::Result<History> {
 type AppResult = Result<(), Box<dyn std::error::Error>>;
 
 pub const CAPTURE_CANCELED: i32 = 2;
+pub const RETAKE_PROBE_ARG: &str = "--retake-probe";
 
-pub fn run_capture(profile: PathBuf, destination: &str, shape: CaptureShape) -> io::Result<bool> {
+#[derive(Clone, Copy)]
+pub enum CaptureSource {
+    Desktop,
+    CachedProbe,
+}
+
+pub fn run_capture(
+    profile: PathBuf,
+    destination: &str,
+    shape: CaptureShape,
+    source: CaptureSource,
+) -> io::Result<bool> {
     let to_file = match destination {
         "file" => true,
         "clipboard" => false,
@@ -46,7 +58,12 @@ pub fn run_capture(profile: PathBuf, destination: &str, shape: CaptureShape) -> 
             ));
         }
     };
-    let Some(image) = platform::select_capture(shape)? else {
+    let image = match source {
+        CaptureSource::Desktop => platform::select_capture(shape)?,
+        // An inactive Windows test desktop cannot capture screen pixels.
+        CaptureSource::CachedProbe => Some(capture::load_last(&profile)?),
+    };
+    let Some(image) = image else {
         return Ok(false);
     };
     let export = if to_file {
@@ -71,7 +88,7 @@ fn finish_capture(profile: &Path, image: &RgbaImage, export: io::Result<()>) -> 
     Ok(true)
 }
 
-pub fn run_editor(profile: &Path, for_save: bool) -> AppResult {
+pub fn run_editor(profile: &Path, for_save: bool, source: CaptureSource) -> AppResult {
     let image = capture::load_last(profile);
     #[cfg(target_os = "macos")]
     let image = image.or_else(|error| {
@@ -85,7 +102,15 @@ pub fn run_editor(profile: &Path, for_save: bool) -> AppResult {
     });
     let image = image?;
     let gallery = screenshot_gallery(profile, &image);
-    run_image_editor(profile, for_save, image, String::new(), gallery, true)
+    run_image_editor(
+        profile,
+        for_save,
+        image,
+        String::new(),
+        gallery,
+        true,
+        source,
+    )
 }
 
 /// The new screenshot first, then the images in clipboard history, so the
@@ -152,7 +177,15 @@ pub fn run_clipboard_images(profile: &Path, origin: usize, selected: Option<i64>
         #[cfg(windows)]
         origin: (origin != 0).then_some(origin),
     };
-    run_image_editor(profile, false, image, caption, Some(gallery), false)
+    run_image_editor(
+        profile,
+        false,
+        image,
+        caption,
+        Some(gallery),
+        false,
+        CaptureSource::Desktop,
+    )
 }
 
 fn run_image_editor(
@@ -162,6 +195,7 @@ fn run_image_editor(
     caption: String,
     gallery: Option<Gallery>,
     screenshot: bool,
+    capture_source: CaptureSource,
 ) -> AppResult {
     let appearance = crate::locale::load(profile);
     let title = if screenshot {
@@ -198,6 +232,7 @@ fn run_image_editor(
                 texture: texture(&creation.egui_ctx, &image, "latest-screenshot"),
                 profile,
                 for_save,
+                capture_source,
                 retake: None,
                 gallery,
                 image,
@@ -273,6 +308,7 @@ impl Gallery {
 struct Editor {
     profile: PathBuf,
     for_save: bool,
+    capture_source: CaptureSource,
     retake: Option<Child>,
     gallery: Option<Gallery>,
     image: RgbaImage,
@@ -377,12 +413,17 @@ impl Editor {
             .ok_or_else(|| io::Error::other("Screenshot editor window unavailable"))?;
         let executable = std::env::current_exe()?;
         window.set_visible(false);
-        let child = Command::new(executable)
+        let mut command = Command::new(executable);
+        command
             .arg("--capture")
             .arg(&self.profile)
             .arg(if self.for_save { "file" } else { "clipboard" })
             .arg(shape.arg())
-            .arg("--report-cancel")
+            .arg("--report-cancel");
+        if matches!(self.capture_source, CaptureSource::CachedProbe) {
+            command.arg(RETAKE_PROBE_ARG);
+        }
+        let child = command
             .spawn()
             .inspect_err(|_| restore_editor_window(frame))?;
         self.retake = Some(child);
@@ -1283,6 +1324,7 @@ mod tests {
         let mut editor = Editor {
             profile: profile.path().to_owned(),
             for_save: false,
+            capture_source: CaptureSource::Desktop,
             retake: None,
             gallery: Some(Gallery {
                 store,
@@ -1424,6 +1466,7 @@ mod width_field_tests {
         Editor {
             profile: profile.to_owned(),
             for_save: false,
+            capture_source: CaptureSource::Desktop,
             retake: None,
             gallery: Some(Gallery {
                 store,

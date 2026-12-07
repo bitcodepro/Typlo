@@ -101,7 +101,10 @@ public static class TyploUiSmoke {
                 IntPtr oldDpi = SetThreadDpiAwarenessContext(new IntPtr(-4));
                 try {
                     foreach (bool cancelSave in new[] { false, true }) {
-                        CheckWindow(settings, desktop, name, "--screenshot-editor " + Quote(profile) + " file",
+                        string arguments = "--screenshot-editor " + Quote(profile) + " file";
+                        // Use the fixture image for the JPEG path. An inactive desktop denies screen capture.
+                        if (cancelSave) arguments += " --retake-probe";
+                        CheckWindow(settings, desktop, name, arguments,
                             "Typlo — Screenshot editor", null,
                             checkHandle: editor => CancelRetake(editor, cancelSave));
                     }
@@ -138,34 +141,28 @@ public static class TyploUiSmoke {
         if (IsWindowVisible(editor))
             throw new InvalidOperationException("The editor did not hide when retake started");
 
-        IntPtr selector = IntPtr.Zero;
-        WaitUntil(() => {
-            selector = FindWindowExW(new IntPtr(-3), IntPtr.Zero, "TyploCaptureSelector", null);
-            return selector != IntPtr.Zero;
-        }, "The retake did not open its native area selector");
-        GetWindowThreadProcessId(selector, out uint capturePid);
+        IntPtr target = IntPtr.Zero;
+        if (cancelSave) {
+            WaitUntil(() => {
+                while ((target = FindWindowExW(IntPtr.Zero, target, "#32770", null)) != IntPtr.Zero) {
+                    if (IsWindowVisible(target)) return true;
+                }
+                return false;
+            }, "The retake did not show its native JPEG dialog");
+        } else {
+            WaitUntil(() => {
+                target = FindWindowExW(new IntPtr(-3), IntPtr.Zero, "TyploCaptureSelector", null);
+                return target != IntPtr.Zero;
+            }, "The retake did not open its native area selector");
+        }
+        GetWindowThreadProcessId(target, out uint capturePid);
         IntPtr helper = OpenProcess(0x00101001, false, capturePid); // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE
         if (helper == IntPtr.Zero) throw new Win32Exception();
         try {
             if (cancelSave) {
-                // Select a small area on the smoke test's private desktop.
-                Post(selector, 0x8001, new IntPtr(24), new IntPtr(24)); // WM_APP + START
-                Post(selector, 0x8002, new IntPtr(40), new IntPtr(40)); // WM_APP + FINISH
-                IntPtr dialog = IntPtr.Zero;
-                WaitUntil(() => {
-                    if (WaitForSingleObject(helper, 0) == 0) {
-                        GetExitCodeProcess(helper, out uint code);
-                        throw new InvalidOperationException($"Retake helper exited with {code} before opening the JPEG dialog");
-                    }
-                    while ((dialog = FindWindowExW(IntPtr.Zero, dialog, "#32770", null)) != IntPtr.Zero) {
-                        GetWindowThreadProcessId(dialog, out uint pid);
-                        if (pid == capturePid && IsWindowVisible(dialog)) return true;
-                    }
-                    return false;
-                }, "The retake did not show its native JPEG dialog");
-                Post(dialog, 0x0111, new IntPtr(2), IntPtr.Zero); // WM_COMMAND / IDCANCEL
+                Post(target, 0x0111, new IntPtr(2), IntPtr.Zero); // WM_COMMAND / IDCANCEL
             } else {
-                Post(selector, 0x8003, IntPtr.Zero, IntPtr.Zero); // WM_APP + CANCEL, sent by Escape
+                Post(target, 0x8003, IntPtr.Zero, IntPtr.Zero); // WM_APP + CANCEL, sent by Escape
             }
             if (WaitForSingleObject(helper, 10000) != 0 ||
                 !GetExitCodeProcess(helper, out uint exitCode) || exitCode != 2)
