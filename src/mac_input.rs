@@ -8,6 +8,7 @@ use crate::{
     lexicon::Decision,
     snippets::Snippets,
     typing::{self, Input, RecentInput},
+    unix_clipboard::HistoryPasteRequest,
 };
 use std::{
     collections::HashMap,
@@ -219,7 +220,11 @@ pub(super) fn paste_modifiers_released() -> bool {
 }
 
 #[cfg(feature = "gui")]
-pub(super) fn paste_to(pid: i32, version: isize) -> io::Result<()> {
+pub(super) fn paste_to(
+    pid: i32,
+    version: isize,
+    can_dispatch: impl FnOnce() -> bool,
+) -> io::Result<()> {
     if !unsafe { CGPreflightPostEventAccess() } {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -237,6 +242,9 @@ pub(super) fn paste_to(pid: i32, version: isize) -> io::Result<()> {
         version,
         || objc2_app_kit::NSPasteboard::generalPasteboard().changeCount(),
         || {
+            if !can_dispatch() {
+                return Err(crate::edit::paste_origin_changed());
+            }
             unsafe {
                 CGEventPostToPid(pid, down.get());
                 CGEventPostToPid(pid, up.get());
@@ -434,8 +442,7 @@ enum Message {
     OpenHistory(Option<[u32; 2]>),
     PasteHistory {
         child: u32,
-        generation: u32,
-        version: isize,
+        request: HistoryPasteRequest,
         input_revision: usize,
     },
     Command(Operation, usize, Instant),
@@ -904,11 +911,10 @@ fn process(
     let mut editor = AxEditor::new()?;
     let mut history = super::history::History::default();
     let paste_revision = Arc::clone(&revision);
-    let request_paste = move |child, generation, version| {
+    let request_paste = move |child, request| {
         let _ = history_sender.send(Message::PasteHistory {
             child,
-            generation,
-            version,
+            request,
             input_revision: paste_revision.load(Ordering::Acquire),
         });
     };
@@ -1084,13 +1090,10 @@ fn process(
             }
             Ok(Message::PasteHistory {
                 child,
-                generation,
-                version,
+                request,
                 input_revision,
             }) => {
-                if let Err(error) =
-                    history.request_paste(child, generation, version, input_revision)
-                {
+                if let Err(error) = history.request_paste(child, request, input_revision) {
                     crate::runtime_error!("Typlo clipboard reply: {error}");
                 }
             }

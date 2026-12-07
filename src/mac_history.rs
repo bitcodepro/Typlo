@@ -4,7 +4,10 @@ use super::{
     AXUIElementCopyAttributeValue, AXUIElementCreateApplication, AXUIElementGetPid, Cf, NULL,
     input, status,
 };
-use crate::unix_clipboard::{DISMISS_HISTORY, HISTORY_PASTE_REPLY, history_command};
+use crate::unix_clipboard::{
+    DISMISS_HISTORY, HISTORY_PASTE_PREPARED, HISTORY_PASTE_REPLY, HistoryPasteRequest,
+    history_command,
+};
 use std::{
     io::{self, Read, Write},
     path::Path,
@@ -35,6 +38,7 @@ const PASTE_TIMEOUT: Duration = Duration::from_millis(1200);
 struct PendingPaste {
     version: isize,
     input_revision: usize,
+    activated: bool,
     next_check: Instant,
     deadline: Instant,
 }
@@ -72,7 +76,7 @@ impl History {
         &mut self,
         profile: &Path,
         opening: Opening,
-        request_paste: impl Fn(u32, u32, isize) + Send + 'static,
+        request_paste: impl Fn(u32, HistoryPasteRequest) + Send + 'static,
     ) -> io::Result<()> {
         let pid = opening.pid;
         let open = if let Some(child) = self.child.as_mut() {
@@ -96,7 +100,7 @@ impl History {
             self.target = opening.target;
         }
         self.origin = pid;
-        self.generation = (self.generation % (u32::MAX - 2)) + 1;
+        self.generation = (self.generation % (HISTORY_PASTE_PREPARED - 1)) + 1;
         let origin = pid.map(|pid| [self.generation, pid]);
         if open {
             // A nonzero generation starts a new session even without a paste target.
@@ -116,12 +120,10 @@ impl History {
         let reader = std::thread::Builder::new()
             .name("typlo-history-request".into())
             .spawn(move || {
-                let mut frame = [0; 12];
+                let mut frame = [0; HistoryPasteRequest::SIZE];
                 while output.read_exact(&mut frame).is_ok() {
-                    let generation = u32::from_le_bytes(frame[..4].try_into().unwrap());
-                    let version = i64::from_le_bytes(frame[4..].try_into().unwrap());
-                    if let Ok(version) = isize::try_from(version) {
-                        request_paste(pid, generation, version);
+                    if let Some(request) = HistoryPasteRequest::decode(frame) {
+                        request_paste(pid, request);
                     }
                 }
             });
@@ -137,11 +139,10 @@ impl History {
     pub fn request_paste(
         &mut self,
         child_pid: u32,
-        generation: u32,
-        version: isize,
+        request: HistoryPasteRequest,
         input_revision: usize,
     ) -> io::Result<()> {
-        if generation != self.generation
+        if request.generation() != self.generation
             || self
                 .child
                 .as_ref()
@@ -150,28 +151,70 @@ impl History {
             return Ok(());
         }
         #[cfg(feature = "gui")]
-        {
-            if self.target.is_none() {
-                return self.reply_to_paste(Err(io::Error::other(crate::locale::text(
-                    "rust.errors.originUnavailable",
-                    "The original window is unavailable",
-                ))));
-            }
-            if self.pending.is_none() {
-                let now = Instant::now();
+        match request {
+            HistoryPasteRequest::Prepare {
+                generation,
+                version,
+            } => {
+                if self.target.is_none() {
+                    return self.reply_to_paste(Err(io::Error::other(crate::locale::text(
+                        "rust.errors.originUnavailable",
+                        "The original window is unavailable",
+                    ))));
+                }
+                if self.pending.is_some() {
+                    return Ok(());
+                }
+
+                // Take the input snapshot before the popup gives up focus.
+                let deadline = Instant::now() + PASTE_TIMEOUT;
                 self.pending = Some(PendingPaste {
                     version,
                     input_revision,
-                    next_check: now + PASTE_POLL_INTERVAL,
-                    deadline: now + PASTE_TIMEOUT,
+                    activated: false,
+                    next_check: deadline,
+                    deadline,
                 });
+                let reply = [
+                    HISTORY_PASTE_PREPARED.to_le_bytes(),
+                    generation.to_le_bytes(),
+                ]
+                .concat();
+                if let Err(error) = self.send(&reply) {
+                    self.pending = None;
+                    if error.kind() != io::ErrorKind::BrokenPipe {
+                        return Err(error);
+                    }
+                }
+                Ok(())
             }
-            Ok(())
+            HistoryPasteRequest::Activated { .. } => {
+                if let Some(pending) = &mut self.pending {
+                    pending.activated = true;
+                    pending.next_check = Instant::now();
+                }
+                Ok(())
+            }
+            HistoryPasteRequest::Cancel { .. } => {
+                if self.pending.take().is_some() {
+                    self.reply_to_paste(Err(io::Error::other(crate::locale::text(
+                        "rust.errors.originWindow",
+                        "Could not return to the original window",
+                    ))))
+                } else {
+                    Ok(())
+                }
+            }
         }
         #[cfg(not(feature = "gui"))]
         {
-            let _ = (version, input_revision);
-            self.reply_to_paste(Err(io::ErrorKind::Unsupported.into()))
+            let _ = input_revision;
+            if let HistoryPasteRequest::Prepare { version, .. } = request {
+                let _ = version;
+                self.reply_to_paste(Err(io::ErrorKind::Unsupported.into()))
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -404,11 +447,15 @@ impl PendingPaste {
             Err(error) => return Some(Err(error)),
         }
         let expected_input = self.input_revision;
+        let activated = self.activated;
         self.poll_when_ready(
             now,
             || input_revision.load(Ordering::Acquire) == expected_input,
             || {
-                if !input::paste_modifiers_released() || !app_is_frontmost(original.pid) {
+                if !activated
+                    || !input::paste_modifiers_released()
+                    || !app_is_frontmost(original.pid)
+                {
                     return Ok(false);
                 }
                 let Ok(current) = history_target(editor, original.pid) else {
@@ -422,7 +469,10 @@ impl PendingPaste {
                 if child.try_wait()?.is_some() {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
-                input::paste_to(original.pid, version)
+                input::paste_to(original.pid, version, || {
+                    app_is_frontmost(original.pid)
+                        && input_revision.load(Ordering::Acquire) == expected_input
+                })
             },
         )
     }
@@ -560,6 +610,7 @@ fn pending_paste_yields_until_ready_or_timed_out() {
     let mut pending = PendingPaste {
         version: 17,
         input_revision: 42,
+        activated: true,
         next_check: now,
         deadline: now + PASTE_TIMEOUT,
     };
@@ -621,6 +672,7 @@ fn pending_paste_never_dispatches_after_input_changes_during_focus_verification(
     let mut pending = PendingPaste {
         version: 17,
         input_revision: 42,
+        activated: true,
         next_check: now,
         deadline: now + PASTE_TIMEOUT,
     };
@@ -643,6 +695,83 @@ fn pending_paste_never_dispatches_after_input_changes_during_focus_verification(
 
 #[cfg(all(test, feature = "gui"))]
 #[test]
+fn click_between_activation_and_delayed_child_reply_cancels_window_only_paste() {
+    let child = std::process::Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let child_pid = child.id();
+    let generation = 23;
+    let mut history = History {
+        child: Some(child),
+        origin: Some(7),
+        generation,
+        target: Some(HistoryTarget {
+            pid: 7,
+            window: HistoryWindow::WindowServer(12),
+            field: None,
+            document: None,
+        }),
+        ..History::default()
+    };
+
+    let input = AtomicUsize::new(42);
+    history
+        .request_paste(
+            child_pid,
+            HistoryPasteRequest::Prepare {
+                generation,
+                version: 17,
+            },
+            input.load(Ordering::Acquire),
+        )
+        .unwrap();
+    assert!(!history.pending.as_ref().unwrap().activated);
+
+    // The popup can now activate the original app. Before its activation
+    // acknowledgement reaches the worker, the user clicks a different field.
+    input.fetch_add(1, Ordering::AcqRel);
+    std::thread::sleep(Duration::from_millis(20));
+    history
+        .request_paste(
+            child_pid,
+            HistoryPasteRequest::Activated { generation },
+            input.load(Ordering::Acquire),
+        )
+        .unwrap();
+    let pending = history.pending.as_mut().unwrap();
+    assert!(pending.activated);
+    assert_eq!(pending.input_revision, 42);
+    let baseline = pending.input_revision;
+    assert!(
+        pending
+            .poll_when_ready(
+                Instant::now(),
+                || input.load(Ordering::Acquire) == baseline,
+                || panic!("the click must be noticed before verifying the window"),
+                |_| panic!("paste must never go to the newly clicked field"),
+            )
+            .unwrap()
+            .is_err()
+    );
+
+    let mut child = history.child.take().unwrap();
+    drop(child.stdin.take());
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success());
+    assert_eq!(
+        result.stdout,
+        [
+            HISTORY_PASTE_PREPARED.to_le_bytes(),
+            generation.to_le_bytes()
+        ]
+        .concat()
+    );
+}
+
+#[cfg(all(test, feature = "gui"))]
+#[test]
 fn escape_cancels_a_waiting_paste_even_if_the_original_app_is_not_focused() {
     let child = std::process::Command::new("/bin/cat")
         .stdin(Stdio::piped())
@@ -656,6 +785,7 @@ fn escape_cancels_a_waiting_paste_even_if_the_original_app_is_not_focused() {
         pending: Some(PendingPaste {
             version: 17,
             input_revision: 42,
+            activated: true,
             next_check: now + PASTE_POLL_INTERVAL,
             deadline: now + PASTE_TIMEOUT,
         }),

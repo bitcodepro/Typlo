@@ -1,4 +1,6 @@
 use crate::locale::text as tr;
+#[cfg(target_os = "macos")]
+use crate::unix_clipboard::HistoryPasteRequest;
 use crate::unix_history::{Clip, Entry, History};
 #[cfg(target_os = "linux")]
 use arboard::SetExtLinux;
@@ -237,6 +239,14 @@ pub fn run(profile: PathBuf, origin: Option<[u32; 2]>) -> Result<(), Box<dyn std
                     let window = u32::from_le_bytes(message[..4].try_into().unwrap());
                     let pid = u32::from_le_bytes(message[4..].try_into().unwrap());
                     #[cfg(target_os = "macos")]
+                    if window == crate::unix_clipboard::HISTORY_PASTE_PREPARED {
+                        if signal.send(HistoryMessage::PastePrepared(pid)).is_err() {
+                            break;
+                        }
+                        gui.request_repaint();
+                        continue;
+                    }
+                    #[cfg(target_os = "macos")]
                     if window == crate::unix_clipboard::HISTORY_PASTE_REPLY {
                         let length = pid as usize;
                         if length > 2048 {
@@ -325,7 +335,12 @@ fn mac_history_closes_only_after_paste_succeeds() {
         store,
         commands,
         origin: Some([1, 2]),
-        paste_result: Some(1),
+        paste_result: Some(PendingPaste {
+            id: 1,
+            generation: 1,
+            pid: 2,
+            handoff: true,
+        }),
         focus_seen: true,
         move_up: false,
         entries: Vec::new(),
@@ -351,7 +366,12 @@ fn mac_history_closes_only_after_paste_succeeds() {
         history.finish_paste(Err(io::Error::other("test rejected paste")), ui.ctx());
     })));
     assert!(history.origin.is_some());
-    history.paste_result = Some(1);
+    history.paste_result = Some(PendingPaste {
+        id: 1,
+        generation: 1,
+        pid: 2,
+        handoff: true,
+    });
     assert!(has_close(ctx.run_ui(egui::RawInput::default(), |ui| {
         history.finish_paste(Ok(()), ui.ctx());
     })));
@@ -369,7 +389,17 @@ fn focus_history(ctx: &egui::Context) {
 enum HistoryMessage {
     Open(Option<[u32; 2]>),
     #[cfg(target_os = "macos")]
+    PastePrepared(u32),
+    #[cfg(target_os = "macos")]
     PasteResult(io::Result<()>),
+}
+
+#[cfg(target_os = "macos")]
+struct PendingPaste {
+    id: i64,
+    generation: u32,
+    pid: u32,
+    handoff: bool,
 }
 
 struct View {
@@ -380,7 +410,7 @@ struct View {
     commands: mpsc::Receiver<HistoryMessage>,
     origin: Option<[u32; 2]>,
     #[cfg(target_os = "macos")]
-    paste_result: Option<i64>,
+    paste_result: Option<PendingPaste>,
     #[cfg(target_os = "macos")]
     focus_seen: bool,
     move_up: bool,
@@ -506,15 +536,17 @@ impl View {
         self.write_clipboard(id, plain)?;
         #[cfg(target_os = "macos")]
         if let Some([generation, pid]) = self.origin.filter(|[_, pid]| *pid != std::process::id()) {
-            use std::io::Write;
-            crate::restore_edit_origin(pid as usize)?;
-            let mut request = [0; 12];
-            request[..4].copy_from_slice(&generation.to_le_bytes());
-            request[4..].copy_from_slice(&(version as i64).to_le_bytes());
-            let mut request_pipe = std::io::stdout().lock();
-            request_pipe.write_all(&request)?;
-            request_pipe.flush()?;
-            self.paste_result = Some(id);
+            HistoryPasteRequest::Prepare {
+                generation,
+                version,
+            }
+            .send()?;
+            self.paste_result = Some(PendingPaste {
+                id,
+                generation,
+                pid,
+                handoff: false,
+            });
             return Ok(true);
         }
         #[cfg(target_os = "linux")]
@@ -548,8 +580,37 @@ impl View {
     }
 
     #[cfg(target_os = "macos")]
+    fn activate_paste(&mut self, generation: u32, ui: &egui::Ui) {
+        let Some(paste) = self
+            .paste_result
+            .as_mut()
+            .filter(|pending| pending.generation == generation && !pending.handoff)
+        else {
+            return;
+        };
+        if !ui.input(|input| input.focused) {
+            let _ = HistoryPasteRequest::Cancel { generation }.send();
+            self.paste_result = None;
+            self.origin = None;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        // The resident has recorded the input counter before we return focus.
+        paste.handoff = true;
+        let request = if crate::restore_edit_origin(paste.pid as usize).is_ok() {
+            HistoryPasteRequest::Activated { generation }
+        } else {
+            HistoryPasteRequest::Cancel { generation }
+        };
+        if let Err(error) = request.send() {
+            self.finish_paste(Err(error), ui.ctx());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     fn finish_paste(&mut self, result: io::Result<()>, ctx: &egui::Context) {
-        let Some(id) = self.paste_result.take() else {
+        let Some(PendingPaste { id, .. }) = self.paste_result.take() else {
             return;
         };
         match result {
@@ -758,6 +819,8 @@ impl eframe::App for View {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         match self.commands.try_recv() {
             #[cfg(target_os = "macos")]
+            Ok(HistoryMessage::PastePrepared(generation)) => self.activate_paste(generation, ui),
+            #[cfg(target_os = "macos")]
             Ok(HistoryMessage::PasteResult(outcome)) => self.finish_paste(outcome, ui.ctx()),
             Ok(HistoryMessage::Open(command)) => {
                 if let Some([window, pid]) = command
@@ -807,7 +870,11 @@ impl eframe::App for View {
             let focused = ui.input(|input| input.focused);
             // The deliberate focus hand-off during a paste must be allowed.
             // Any other switch risks reusing an origin from a different field.
-            if self.focus_seen && !focused && self.paste_result.is_none() && self.viewer.is_none() {
+            let handing_off = self
+                .paste_result
+                .as_ref()
+                .is_some_and(|pending| pending.handoff);
+            if self.focus_seen && !focused && !handing_off && self.viewer.is_none() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
             }
