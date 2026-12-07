@@ -18,7 +18,7 @@ use windows_sys::Win32::{
         },
         WindowsAndMessaging::{
             GetForegroundWindow, GetWindowThreadProcessId, MB_ICONINFORMATION, MessageBoxW,
-            SW_HIDE, SetForegroundWindow, ShowWindow,
+            SetForegroundWindow,
         },
     },
 };
@@ -84,10 +84,6 @@ pub(super) fn publish_original(
 
 pub(super) fn publish_image(window: Window, image: &RgbaImage) -> io::Result<()> {
     clipio::publish_screenshot(image, window)
-}
-
-pub(super) fn hide_editor(frame: &eframe::Frame) {
-    unsafe { ShowWindow(window(frame), SW_HIDE) };
 }
 
 pub(super) fn load_history_image(

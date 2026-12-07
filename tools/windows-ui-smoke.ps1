@@ -6,6 +6,7 @@ $ErrorActionPreference = 'Stop'
 $native = @'
 using System;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -29,20 +30,24 @@ public static class TyploUiSmoke {
     delegate bool WindowCallback(IntPtr window, IntPtr context);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateDesktopW(string name, IntPtr device, IntPtr mode, uint flags, uint access, IntPtr attributes);
     [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool SetThreadDesktop(IntPtr desktop);
     [DllImport("user32.dll")] static extern bool EnumDesktopWindows(IntPtr desktop, WindowCallback callback, IntPtr context);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr window, out Rect rect);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string className, string title);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr window, StringBuilder text, int count);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr window);
     [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(Point p, uint flags);
     [DllImport("user32.dll")] static extern bool GetMonitorInfoW(IntPtr monitor, ref MonitorInfo info);
-    [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool PostMessageW(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out int value, int size);
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern uint ExtractIconExW(string path, int index, IntPtr large, IntPtr small, uint count);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool CreateProcessW(string app, StringBuilder args, IntPtr processAttributes, IntPtr threadAttributes, bool inherit, uint flags, IntPtr environment, string directory, ref StartupInfo startup, out ProcessInfo process);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
     [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle, uint timeout);
     [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr handle, uint code);
     [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr handle, out uint code);
@@ -74,7 +79,7 @@ public static class TyploUiSmoke {
             CheckWindow(settings, desktop, desktopName, "--profile " + Quote(russian), "Typlo — настройки", null);
             File.WriteAllBytes(Path.Combine(profile, "latest-screenshot.png"), Convert.FromBase64String(
                 "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAEklEQVR4nGMwSlnwHxkzEBQAAJPZGn0DcOafAAAAAElFTkSuQmCC"));
-            CheckWindow(settings, desktop, desktopName, "--screenshot-editor " + Quote(profile) + " file", "Typlo — Screenshot editor", null);
+            CheckCanceledRetakes(settings, desktop, desktopName, profile);
             MonitorInfo monitor = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
             if (!GetMonitorInfoW(MonitorFromPoint(new Point(0, 0), 1), ref monitor)) throw new Win32Exception();
             Rect work = monitor.Work;
@@ -84,6 +89,107 @@ public static class TyploUiSmoke {
             if (oldDpi != IntPtr.Zero) SetThreadDpiAwarenessContext(oldDpi);
             CloseDesktop(desktop);
         }
+    }
+
+    static void CheckCanceledRetakes(string settings, IntPtr desktop, string name, string profile) {
+        Exception failure = null;
+        // The capture helper uses a message-only window, which FindWindowEx
+        // can only find on the calling thread's desktop.
+        var probe = new Thread(() => {
+            try {
+                if (!SetThreadDesktop(desktop)) throw new Win32Exception();
+                IntPtr oldDpi = SetThreadDpiAwarenessContext(new IntPtr(-4));
+                try {
+                    CheckWindow(settings, desktop, name, "--screenshot-editor " + Quote(profile) + " file",
+                        "Typlo — Screenshot editor", null, checkHandle: editor => {
+                            CancelRetake(editor, cancelSave: false);
+                            CancelRetake(editor, cancelSave: true);
+                        });
+                } finally {
+                    if (oldDpi != IntPtr.Zero) SetThreadDpiAwarenessContext(oldDpi);
+                }
+            } catch (Exception error) {
+                failure = error;
+            }
+        });
+        probe.Start();
+        probe.Join();
+        if (failure != null) throw new InvalidOperationException("Screenshot editor retake smoke failed", failure);
+    }
+
+    static void CancelRetake(IntPtr editor, bool cancelSave) {
+        if (!GetClientRect(editor, out var client))
+            throw new InvalidOperationException("The editor has no client area");
+        double scale = GetDpiForWindow(editor) / 96.0;
+        // The Rectangle button is the first action in the bottom toolbar.
+        int x = (int)Math.Round(40 * scale);
+        int y = client.Bottom - (int)Math.Round(15 * scale);
+        var point = new IntPtr((y << 16) | x);
+        var wait = Stopwatch.StartNew();
+        do {
+            Post(editor, 0x0200, IntPtr.Zero, point);          // WM_MOUSEMOVE
+            Post(editor, 0x0201, new IntPtr(1), point);         // WM_LBUTTONDOWN
+            Post(editor, 0x0202, IntPtr.Zero, point);          // WM_LBUTTONUP
+            Thread.Sleep(150);
+        } while (IsWindowVisible(editor) && wait.ElapsedMilliseconds < 5000);
+        if (IsWindowVisible(editor))
+            throw new InvalidOperationException("The editor did not hide when retake started");
+
+        IntPtr selector = IntPtr.Zero;
+        WaitUntil(() => {
+            selector = FindWindowExW(new IntPtr(-3), IntPtr.Zero, "TyploCaptureSelector", null);
+            return selector != IntPtr.Zero;
+        }, "The retake did not open its native area selector");
+        GetWindowThreadProcessId(selector, out uint capturePid);
+        IntPtr helper = OpenProcess(0x00101001, false, capturePid); // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE
+        if (helper == IntPtr.Zero) throw new Win32Exception();
+        try {
+            if (cancelSave) {
+                // Select a small area on the smoke test's private desktop.
+                Post(selector, 0x8001, new IntPtr(24), new IntPtr(24)); // WM_APP + START
+                Post(selector, 0x8002, new IntPtr(40), new IntPtr(40)); // WM_APP + FINISH
+                IntPtr dialog = IntPtr.Zero;
+                WaitUntil(() => {
+                    if (WaitForSingleObject(helper, 0) == 0) {
+                        GetExitCodeProcess(helper, out uint code);
+                        throw new InvalidOperationException($"Retake helper exited with {code} before opening the JPEG dialog");
+                    }
+                    while ((dialog = FindWindowExW(IntPtr.Zero, dialog, "#32770", null)) != IntPtr.Zero) {
+                        GetWindowThreadProcessId(dialog, out uint pid);
+                        if (pid == capturePid && IsWindowVisible(dialog)) return true;
+                    }
+                    return false;
+                }, "The retake did not show its native JPEG dialog");
+                Post(dialog, 0x0111, new IntPtr(2), IntPtr.Zero); // WM_COMMAND / IDCANCEL
+            } else {
+                Post(selector, 0x8003, IntPtr.Zero, IntPtr.Zero); // WM_APP + CANCEL, sent by Escape
+            }
+            if (WaitForSingleObject(helper, 10000) != 0 ||
+                !GetExitCodeProcess(helper, out uint exitCode) || exitCode != 2)
+                throw new InvalidOperationException("Retake did not report cancellation");
+            WaitUntil(() => IsWindowVisible(editor), "The original editor window stayed hidden after canceling retake");
+            Console.WriteLine(cancelSave
+                ? "PASS canceling the JPEG save dialog restores the visible original editor"
+                : "PASS canceling area selection restores the visible original editor");
+        } finally {
+            if (WaitForSingleObject(helper, 0) != 0) {
+                TerminateProcess(helper, 1);
+                WaitForSingleObject(helper, 3000);
+            }
+            CloseHandle(helper);
+        }
+    }
+
+    static void WaitUntil(Func<bool> predicate, string error) {
+        var wait = Stopwatch.StartNew();
+        while (!predicate()) {
+            if (wait.ElapsedMilliseconds >= 10000) throw new TimeoutException(error);
+            Thread.Sleep(25);
+        }
+    }
+
+    static void Post(IntPtr window, uint message, IntPtr word, IntPtr value) {
+        if (!PostMessageW(window, message, word, value)) throw new Win32Exception();
     }
 
     static bool ResidentReady(string log, uint pid) {
@@ -221,7 +327,7 @@ public static class TyploUiSmoke {
             });
     }
 
-    static void CheckWindow(string exe, IntPtr desktop, string name, string arguments, string title, Action<Rect, uint> check, bool? expectedDark = null) {
+    static void CheckWindow(string exe, IntPtr desktop, string name, string arguments, string title, Action<Rect, uint> check, bool? expectedDark = null, Action<IntPtr> checkHandle = null) {
         var process = Start(exe, name, arguments);
         IntPtr found = IntPtr.Zero;
         try {
@@ -244,6 +350,7 @@ public static class TyploUiSmoke {
             if (found == IntPtr.Zero || !GetWindowRect(found, out var rect))
                 throw new InvalidOperationException($"Window did not appear: {title}");
             check?.Invoke(rect, GetDpiForWindow(found));
+            checkHandle?.Invoke(found);
             if (expectedDark is bool dark) {
                 for (int i = 0; i < 20; i++) {
                     if (DwmGetWindowAttribute(found, 20, out int value, sizeof(int)) < 0) break;

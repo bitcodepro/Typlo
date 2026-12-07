@@ -129,20 +129,6 @@ pub(super) fn window(_: &eframe::Frame) -> Window {
     MainThreadMarker::new()
 }
 
-pub(super) fn hide_editor(frame: &eframe::Frame) {
-    use objc2_app_kit::NSView;
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    if let Some(RawWindowHandle::AppKit(handle)) =
-        frame.window_handle().ok().map(|handle| handle.as_raw())
-    {
-        // Winit owns this NSView and the handle is valid while the frame exists.
-        let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
-        if let Some(window) = view.window() {
-            window.orderOut(None);
-        }
-    }
-}
-
 pub(super) fn notify(message: &str) {
     if let Some(main) = MainThreadMarker::new() {
         let app = NSApplication::sharedApplication(main);

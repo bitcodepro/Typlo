@@ -372,28 +372,37 @@ impl Editor {
         context: &egui::Context,
         shape: CaptureShape,
     ) -> io::Result<()> {
-        let child = Command::new(std::env::current_exe()?)
+        let window = frame
+            .winit_window()
+            .ok_or_else(|| io::Error::other("Screenshot editor window unavailable"))?;
+        let executable = std::env::current_exe()?;
+        window.set_visible(false);
+        let child = Command::new(executable)
             .arg("--capture")
             .arg(&self.profile)
             .arg(if self.for_save { "file" } else { "clipboard" })
             .arg(shape.arg())
             .arg("--report-cancel")
-            .spawn()?;
+            .spawn()
+            .inspect_err(|_| restore_editor_window(frame))?;
         self.retake = Some(child);
-        platform::hide_editor(frame);
         context.request_repaint_after(Duration::from_millis(50));
         Ok(())
     }
 
-    fn complete_retake(&mut self, context: &egui::Context, result: io::Result<bool>) {
+    fn complete_retake(
+        &mut self,
+        context: &egui::Context,
+        result: io::Result<bool>,
+        restore: impl FnOnce(),
+    ) {
         match result {
             Ok(true) => context.send_viewport_cmd(egui::ViewportCommand::Close),
             result => {
                 if let Err(error) = result {
                     self.status = error.to_string();
                 }
-                context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                context.send_viewport_cmd(egui::ViewportCommand::Focus);
+                restore();
             }
         }
     }
@@ -405,6 +414,13 @@ impl Drop for Editor {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+fn restore_editor_window(frame: &eframe::Frame) {
+    if let Some(window) = frame.winit_window() {
+        window.set_visible(true);
+        window.focus_window();
     }
 }
 
@@ -917,7 +933,7 @@ impl eframe::App for Editor {
         visuals.panel_fill.to_normalized_gamma_f32()
     }
 
-    fn logic(&mut self, context: &egui::Context, _: &mut eframe::Frame) {
+    fn logic(&mut self, context: &egui::Context, frame: &mut eframe::Frame) {
         let Some(child) = &mut self.retake else {
             return;
         };
@@ -934,7 +950,7 @@ impl eframe::App for Editor {
             }
         };
         self.retake = None;
-        self.complete_retake(context, result);
+        self.complete_retake(context, result, || restore_editor_window(frame));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -1451,11 +1467,12 @@ mod width_field_tests {
         assert_ne!(rendered, original);
 
         for exit in [Some(CAPTURE_CANCELED), Some(1), None] {
+            let mut restored = false;
             let output = context.run_ui(egui::RawInput::default(), |_| {
-                editor.complete_retake(&context, retake_result(exit));
+                editor.complete_retake(&context, retake_result(exit), || restored = true);
             });
             let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
-            assert!(commands.contains(&egui::ViewportCommand::Visible(true)));
+            assert!(restored);
             assert!(!commands.contains(&egui::ViewportCommand::Close));
             assert_eq!(editor.rendered(), rendered);
             assert_eq!(editor.image, original);
@@ -1463,7 +1480,9 @@ mod width_field_tests {
         }
 
         let output = context.run_ui(egui::RawInput::default(), |_| {
-            editor.complete_retake(&context, retake_result(Some(0)));
+            editor.complete_retake(&context, retake_result(Some(0)), || {
+                panic!("a completed capture must close the editor")
+            });
         });
         assert!(
             output.viewport_output[&egui::ViewportId::ROOT]
