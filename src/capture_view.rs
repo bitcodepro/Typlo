@@ -9,12 +9,8 @@ use std::{
     collections::HashMap,
     io,
     path::{Path, PathBuf},
-    sync::Arc,
-};
-
-#[cfg(target_os = "macos")]
-use std::{
     process::{Child, Command},
+    sync::Arc,
     time::Duration,
 };
 
@@ -26,8 +22,6 @@ mod platform;
 mod platform;
 #[cfg(target_os = "macos")]
 pub use platform::open_clipboard_images;
-#[cfg(windows)]
-pub use platform::run_capture;
 use platform::{History, OriginalClip, Window, load_history_image};
 
 fn open_history(profile: &Path) -> io::Result<History> {
@@ -39,11 +33,21 @@ fn open_history(profile: &Path) -> io::Result<History> {
 
 type AppResult = Result<(), Box<dyn std::error::Error>>;
 
-#[cfg(target_os = "macos")]
 pub const CAPTURE_CANCELED: i32 = 2;
+pub const RETAKE_PROBE_ARG: &str = "--retake-probe";
 
-#[cfg(target_os = "macos")]
-pub fn run_capture(profile: PathBuf, destination: &str, shape: CaptureShape) -> io::Result<bool> {
+#[derive(Clone, Copy)]
+pub enum CaptureSource {
+    Desktop,
+    CachedProbe,
+}
+
+pub fn run_capture(
+    profile: PathBuf,
+    destination: &str,
+    shape: CaptureShape,
+    source: CaptureSource,
+) -> io::Result<bool> {
     let to_file = match destination {
         "file" => true,
         "clipboard" => false,
@@ -54,7 +58,12 @@ pub fn run_capture(profile: PathBuf, destination: &str, shape: CaptureShape) -> 
             ));
         }
     };
-    let Some(image) = platform::select_capture(shape)? else {
+    let image = match source {
+        CaptureSource::Desktop => platform::select_capture(shape)?,
+        // An inactive Windows test desktop cannot capture screen pixels.
+        CaptureSource::CachedProbe => Some(capture::load_last(&profile)?),
+    };
+    let Some(image) = image else {
         return Ok(false);
     };
     let export = if to_file {
@@ -68,7 +77,6 @@ pub fn run_capture(profile: PathBuf, destination: &str, shape: CaptureShape) -> 
     finish_capture(&profile, &image, export)
 }
 
-#[cfg(target_os = "macos")]
 fn finish_capture(profile: &Path, image: &RgbaImage, export: io::Result<()>) -> io::Result<bool> {
     export?;
     if let Err(error) = capture::remember(image, profile) {
@@ -80,7 +88,7 @@ fn finish_capture(profile: &Path, image: &RgbaImage, export: io::Result<()>) -> 
     Ok(true)
 }
 
-pub fn run_editor(profile: &Path, for_save: bool) -> AppResult {
+pub fn run_editor(profile: &Path, for_save: bool, source: CaptureSource) -> AppResult {
     let image = capture::load_last(profile);
     #[cfg(target_os = "macos")]
     let image = image.or_else(|error| {
@@ -94,7 +102,15 @@ pub fn run_editor(profile: &Path, for_save: bool) -> AppResult {
     });
     let image = image?;
     let gallery = screenshot_gallery(profile, &image);
-    run_image_editor(profile, for_save, image, String::new(), gallery, true)
+    run_image_editor(
+        profile,
+        for_save,
+        image,
+        String::new(),
+        gallery,
+        true,
+        source,
+    )
 }
 
 /// The new screenshot first, then the images in clipboard history, so the
@@ -161,7 +177,15 @@ pub fn run_clipboard_images(profile: &Path, origin: usize, selected: Option<i64>
         #[cfg(windows)]
         origin: (origin != 0).then_some(origin),
     };
-    run_image_editor(profile, false, image, caption, Some(gallery), false)
+    run_image_editor(
+        profile,
+        false,
+        image,
+        caption,
+        Some(gallery),
+        false,
+        CaptureSource::Desktop,
+    )
 }
 
 fn run_image_editor(
@@ -171,6 +195,7 @@ fn run_image_editor(
     caption: String,
     gallery: Option<Gallery>,
     screenshot: bool,
+    capture_source: CaptureSource,
 ) -> AppResult {
     let appearance = crate::locale::load(profile);
     let title = if screenshot {
@@ -207,7 +232,7 @@ fn run_image_editor(
                 texture: texture(&creation.egui_ctx, &image, "latest-screenshot"),
                 profile,
                 for_save,
-                #[cfg(target_os = "macos")]
+                capture_source,
                 retake: None,
                 gallery,
                 image,
@@ -283,7 +308,7 @@ impl Gallery {
 struct Editor {
     profile: PathBuf,
     for_save: bool,
-    #[cfg(target_os = "macos")]
+    capture_source: CaptureSource,
     retake: Option<Child>,
     gallery: Option<Gallery>,
     image: RgbaImage,
@@ -377,7 +402,6 @@ impl Editor {
         output
     }
 
-    #[cfg(target_os = "macos")]
     fn start_retake(
         &mut self,
         frame: &eframe::Frame,
@@ -389,12 +413,17 @@ impl Editor {
             .ok_or_else(|| io::Error::other("Screenshot editor window unavailable"))?;
         let executable = std::env::current_exe()?;
         window.set_visible(false);
-        let child = Command::new(executable)
+        let mut command = Command::new(executable);
+        command
             .arg("--capture")
             .arg(&self.profile)
             .arg(if self.for_save { "file" } else { "clipboard" })
             .arg(shape.arg())
-            .arg("--report-cancel")
+            .arg("--report-cancel");
+        if matches!(self.capture_source, CaptureSource::CachedProbe) {
+            command.arg(RETAKE_PROBE_ARG);
+        }
+        let child = command
             .spawn()
             .inspect_err(|_| restore_editor_window(frame))?;
         self.retake = Some(child);
@@ -402,7 +431,6 @@ impl Editor {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
     fn complete_retake(
         &mut self,
         context: &egui::Context,
@@ -421,7 +449,6 @@ impl Editor {
     }
 }
 
-#[cfg(target_os = "macos")]
 impl Drop for Editor {
     fn drop(&mut self) {
         if let Some(mut child) = self.retake.take() {
@@ -431,7 +458,6 @@ impl Drop for Editor {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn restore_editor_window(frame: &eframe::Frame) {
     if let Some(window) = frame.winit_window() {
         window.set_visible(true);
@@ -439,7 +465,6 @@ fn restore_editor_window(frame: &eframe::Frame) {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn retake_result(exit_code: Option<i32>) -> io::Result<bool> {
     match exit_code {
         Some(0) => Ok(true),
@@ -949,7 +974,6 @@ impl eframe::App for Editor {
         visuals.panel_fill.to_normalized_gamma_f32()
     }
 
-    #[cfg(target_os = "macos")]
     fn logic(&mut self, context: &egui::Context, frame: &mut eframe::Frame) {
         let Some(child) = &mut self.retake else {
             return;
@@ -972,7 +996,6 @@ impl eframe::App for Editor {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         use egui::{Key, Modifiers};
-        #[cfg(target_os = "macos")]
         if self.retake.is_some() {
             return;
         }
@@ -1036,13 +1059,6 @@ impl eframe::App for Editor {
                 }
             }
             if let Some(shape) = retake {
-                #[cfg(windows)]
-                match platform::retake(platform::window(frame), &self.profile, self.for_save, shape)
-                {
-                    Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
-                    Err(error) => self.status = error.to_string(),
-                }
-                #[cfg(target_os = "macos")]
                 match self.start_retake(frame, &context, shape) {
                     Ok(()) => return,
                     Err(error) => self.status = error.to_string(),
@@ -1232,7 +1248,7 @@ fn from_pixel(point: Point, rect: Rect, image: &RgbaImage) -> Pos2 {
     )
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod capture_export_tests {
     use super::*;
 
@@ -1240,7 +1256,7 @@ mod capture_export_tests {
     fn jpeg_export_succeeds_when_the_cache_cannot_be_written() {
         let directory = tempfile::tempdir().unwrap();
         let profile = directory.path().join("unavailable-profile");
-        // A file in place of the profile makes the cache write fail.
+        // A file in place of the profile makes the cache write fail on both platforms.
         std::fs::write(&profile, b"").unwrap();
         let image = RgbaImage::from_pixel(3, 2, image::Rgba([10, 40, 99, 255]));
         assert!(capture::remember(&image, &profile).is_err());
@@ -1308,7 +1324,7 @@ mod tests {
         let mut editor = Editor {
             profile: profile.path().to_owned(),
             for_save: false,
-            #[cfg(target_os = "macos")]
+            capture_source: CaptureSource::Desktop,
             retake: None,
             gallery: Some(Gallery {
                 store,
@@ -1450,7 +1466,7 @@ mod width_field_tests {
         Editor {
             profile: profile.to_owned(),
             for_save: false,
-            #[cfg(target_os = "macos")]
+            capture_source: CaptureSource::Desktop,
             retake: None,
             gallery: Some(Gallery {
                 store,
@@ -1478,7 +1494,6 @@ mod width_field_tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn canceled_retake_restores_editor_with_its_annotations() {
         let profile = tempfile::tempdir().unwrap();

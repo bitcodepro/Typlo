@@ -6,11 +6,7 @@ use crate::{
 };
 use image::RgbaImage;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::{
-    io,
-    os::windows::ffi::OsStringExt,
-    path::{Path, PathBuf},
-};
+use std::{io, os::windows::ffi::OsStringExt, path::PathBuf};
 use windows_sys::Win32::{
     Foundation::HWND,
     Graphics::Dwm::DwmFlush,
@@ -22,7 +18,7 @@ use windows_sys::Win32::{
         },
         WindowsAndMessaging::{
             GetForegroundWindow, GetWindowThreadProcessId, MB_ICONINFORMATION, MessageBoxW,
-            SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindow,
+            SetForegroundWindow,
         },
     },
 };
@@ -31,34 +27,7 @@ pub(super) type Window = HWND;
 pub(super) const NO_WINDOW: Window = std::ptr::null_mut();
 pub(super) const CAPTURE_SHAPES: &[CaptureShape] = &[CaptureShape::Rectangle, CaptureShape::Free];
 
-pub fn run_capture(profile: PathBuf, destination: &str, shape: CaptureShape) -> super::AppResult {
-    let to_file = match destination {
-        "file" => true,
-        "clipboard" => false,
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Unknown screenshot destination",
-            )
-            .into());
-        }
-    };
-    let Some(image) = select_capture(shape)? else {
-        return Ok(());
-    };
-    capture::remember(&image, &profile)?;
-    if to_file {
-        if let Some(path) = save_path(NO_WINDOW)? {
-            capture::write_jpeg(&image, &path)?;
-        }
-    } else {
-        // Copying only fills the clipboard. The editor has its own shortcut.
-        clipio::publish_screenshot(&image, NO_WINDOW)?;
-    }
-    Ok(())
-}
-
-fn select_capture(shape: CaptureShape) -> io::Result<Option<RgbaImage>> {
+pub(super) fn select_capture(shape: CaptureShape) -> io::Result<Option<RgbaImage>> {
     let Some(selection) = capture_selector::select(shape)? else {
         return Ok(None);
     };
@@ -115,30 +84,6 @@ pub(super) fn publish_original(
 
 pub(super) fn publish_image(window: Window, image: &RgbaImage) -> io::Result<()> {
     clipio::publish_screenshot(image, window)
-}
-
-pub(super) fn retake(
-    window: Window,
-    profile: &Path,
-    for_save: bool,
-    shape: CaptureShape,
-) -> io::Result<()> {
-    let executable = std::env::current_exe()?;
-    unsafe {
-        ShowWindow(window, SW_HIDE);
-    }
-    let result = std::process::Command::new(executable)
-        .arg("--capture")
-        .arg(profile)
-        .arg(if for_save { "file" } else { "clipboard" })
-        .arg(shape.arg())
-        .spawn();
-    if result.is_err() {
-        unsafe {
-            ShowWindow(window, SW_SHOW);
-        }
-    }
-    result.map(|_| ())
 }
 
 pub(super) fn load_history_image(
