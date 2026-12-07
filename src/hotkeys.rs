@@ -32,7 +32,11 @@ pub struct DrawingShortcut {
 impl Default for DrawingShortcut {
     fn default() -> Self {
         Self {
-            modifiers: if cfg!(target_os = "macos") { 2 } else { 1 },
+            modifiers: if cfg!(any(windows, target_os = "macos")) {
+                2
+            } else {
+                1
+            },
             button: DrawingButton::Left,
         }
     }
@@ -473,7 +477,7 @@ mod tests {
         assert!(drawing.validate().is_ok());
         assert_eq!(
             DrawingShortcut::modifier_label(drawing.modifiers),
-            if cfg!(target_os = "macos") {
+            if cfg!(any(windows, target_os = "macos")) {
                 "Ctrl"
             } else {
                 "Alt"
@@ -486,7 +490,8 @@ mod tests {
         assert!(invalid.validate().is_err());
         #[cfg(windows)]
         {
-            assert!(drawing.matches(DrawingButton::Left, 1));
+            assert!(drawing.matches(DrawingButton::Left, 2));
+            assert!(!drawing.matches(DrawingButton::Left, 1));
             assert!(!drawing.matches(DrawingButton::Left, 0));
             assert!(!drawing.matches(DrawingButton::Left, 3));
             assert!(!drawing.matches(DrawingButton::Right, 1));
@@ -499,7 +504,7 @@ mod tests {
                 button: DrawingButton::Off,
                 ..drawing
             };
-            assert!(!disabled.matches(DrawingButton::Left, 1));
+            assert!(!disabled.matches(DrawingButton::Left, 2));
         }
     }
 

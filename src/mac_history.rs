@@ -1,6 +1,6 @@
 use super::AxEditor;
 #[cfg(feature = "gui")]
-use super::{AXUIElementGetPid, Cf, input, status};
+use super::{AXUIElementCreateApplication, AXUIElementGetPid, Cf, input, status};
 use crate::unix_clipboard::{DISMISS_HISTORY, HISTORY_PASTE_REPLY, history_command};
 #[cfg(feature = "gui")]
 use std::time::Instant;
@@ -51,7 +51,15 @@ impl History {
             target: pid
                 .filter(|&pid| self.child.as_ref().is_none_or(|child| child.id() != pid))
                 .and_then(|pid| i32::try_from(pid).ok())
-                .and_then(|pid| history_target(editor, pid).ok()),
+                .and_then(|pid| match history_target(editor, pid) {
+                    Ok(target) => Some(target),
+                    Err(error) => {
+                        crate::runtime_error!(
+                            "Typlo clipboard could not capture the paste target: {error}"
+                        );
+                        None
+                    }
+                }),
         }
     }
 
@@ -244,24 +252,37 @@ struct HistoryTarget {
 }
 
 #[cfg(feature = "gui")]
+fn app_is_frontmost(pid: i32) -> bool {
+    objc2_app_kit::NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .is_some_and(|app| app.processIdentifier() == pid)
+}
+
+#[cfg(feature = "gui")]
 fn history_target(editor: &AxEditor, pid: i32) -> io::Result<HistoryTarget> {
     fn element_pid(element: &Cf) -> io::Result<i32> {
         let mut pid = 0;
         status(unsafe { AXUIElementGetPid(element.get(), &mut pid) })?;
         Ok(pid)
     }
-    let application = editor.read(&editor.system, &editor.application)?;
-    if element_pid(&application)? != pid {
+    let application = Cf::take(unsafe { AXUIElementCreateApplication(pid) })?;
+    let focused_field = || {
+        editor
+            .read(&application, &editor.focus_attribute)
+            .or_else(|_| editor.read(&editor.system, &editor.focus_attribute))
+            .map_err(|error| io::Error::other(format!("Focused element: {error}")))
+    };
+    let field = focused_field()?;
+    if element_pid(&field)? != pid {
         return Err(crate::edit::paste_origin_changed());
     }
-    let window_attribute = Cf::string("AXFocusedWindow")?;
-    let window = editor.read(&application, &window_attribute)?;
-    let field = editor.read(&editor.system, &editor.focus_attribute)?;
-    if element_pid(&window)? != pid
-        || element_pid(&field)? != pid
-        || window != editor.read(&application, &window_attribute)?
-        || field != editor.read(&editor.system, &editor.focus_attribute)?
-    {
+    // The focused element's window is available even in apps that omit
+    // AXFocusedWindow on their application object.
+    let window = editor
+        .read(&field, &Cf::string("AXWindow")?)
+        .or_else(|_| editor.read(&application, &Cf::string("AXFocusedWindow")?))
+        .map_err(|error| io::Error::other(format!("Focused window: {error}")))?;
+    if element_pid(&window)? != pid || field != focused_field()? || !app_is_frontmost(pid) {
         return Err(crate::edit::paste_origin_changed());
     }
     Ok(HistoryTarget { pid, window, field })
@@ -284,15 +305,17 @@ impl PendingPaste {
         self.poll_when_ready(
             now,
             || {
-                input::paste_modifiers_released()
-                    && objc2_app_kit::NSWorkspace::sharedWorkspace()
-                        .frontmostApplication()
-                        .is_some_and(|app| app.processIdentifier() == original.pid)
+                if !input::paste_modifiers_released() || !app_is_frontmost(original.pid) {
+                    return Ok(false);
+                }
+                let Ok(current) = history_target(editor, original.pid) else {
+                    // The app can be frontmost before it has restored AX focus.
+                    return Ok(false);
+                };
+                crate::edit::verify_paste_target(original, &current)?;
+                Ok(true)
             },
             |version| {
-                let current = history_target(editor, original.pid)
-                    .map_err(|_| crate::edit::paste_origin_changed())?;
-                crate::edit::verify_paste_target(original, &current)?;
                 if child.try_wait()?.is_some() {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
@@ -304,17 +327,20 @@ impl PendingPaste {
     fn poll_when_ready(
         &mut self,
         now: Instant,
-        ready: impl FnOnce() -> bool,
+        ready: impl FnOnce() -> io::Result<bool>,
         paste: impl FnOnce(isize) -> io::Result<()>,
     ) -> Option<io::Result<()>> {
         if now >= self.deadline {
             return Some(Err(io::ErrorKind::TimedOut.into()));
         }
-        if ready() {
-            return Some(paste(self.version));
+        match ready() {
+            Ok(true) => Some(paste(self.version)),
+            Ok(false) => {
+                self.next_check = self.deadline.min(now + PASTE_POLL_INTERVAL);
+                None
+            }
+            Err(error) => Some(Err(error)),
         }
-        self.next_check = self.deadline.min(now + PASTE_POLL_INTERVAL);
-        None
     }
 }
 
@@ -363,7 +389,7 @@ fn pending_paste_yields_until_ready_or_timed_out() {
     };
     assert!(
         pending
-            .poll_when_ready(now, || false, |_| panic!("paste must wait for focus"))
+            .poll_when_ready(now, || Ok(false), |_| panic!("paste must wait for focus"))
             .is_none()
     );
     assert_eq!(pending.next_check, now + PASTE_POLL_INTERVAL);
@@ -371,7 +397,17 @@ fn pending_paste_yields_until_ready_or_timed_out() {
         pending
             .poll_when_ready(
                 pending.next_check,
-                || true,
+                || Err(crate::edit::paste_origin_changed()),
+                |_| panic!("paste must never run in a different field"),
+            )
+            .unwrap()
+            .is_err()
+    );
+    assert!(
+        pending
+            .poll_when_ready(
+                pending.next_check,
+                || Ok(true),
                 |version| {
                     assert_eq!(version, 17);
                     Ok(())
@@ -382,7 +418,11 @@ fn pending_paste_yields_until_ready_or_timed_out() {
     );
     assert_eq!(
         pending
-            .poll_when_ready(now + PASTE_TIMEOUT, || true, |_| panic!("paste expired"))
+            .poll_when_ready(
+                now + PASTE_TIMEOUT,
+                || Ok(true),
+                |_| panic!("paste expired")
+            )
             .unwrap()
             .unwrap_err()
             .kind(),

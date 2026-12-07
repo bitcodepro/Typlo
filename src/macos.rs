@@ -56,6 +56,8 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> u8;
     fn AXUIElementCreateSystemWide() -> Raw;
+    #[cfg(feature = "gui")]
+    fn AXUIElementCreateApplication(pid: i32) -> Raw;
     fn AXUIElementGetPid(element: Raw, pid: *mut i32) -> i32;
     fn AXUIElementSetMessagingTimeout(element: Raw, timeout: f32) -> i32;
     fn AXUIElementCopyAttributeValue(element: Raw, name: Raw, result: *mut Raw) -> i32;
