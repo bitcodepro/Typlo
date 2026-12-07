@@ -588,6 +588,63 @@ pub use platform::{convert_clipboard, record, watch_wayland, wayland};
 pub(crate) const DISMISS_HISTORY: [u8; 8] = [255; 8];
 #[cfg(target_os = "macos")]
 pub(crate) const HISTORY_PASTE_REPLY: u32 = u32::MAX - 1;
+#[cfg(all(target_os = "macos", feature = "gui"))]
+pub(crate) const HISTORY_PASTE_PREPARED: u32 = u32::MAX - 2;
+#[cfg(target_os = "macos")]
+pub(crate) const HISTORY_PASTE_COPIED_ONLY: u32 = u32::MAX - 3;
+
+#[cfg(target_os = "macos")]
+pub(crate) enum HistoryPasteRequest {
+    Prepare { generation: u32, version: isize },
+    Activated { generation: u32 },
+    Cancel { generation: u32 },
+}
+
+#[cfg(target_os = "macos")]
+impl HistoryPasteRequest {
+    pub(crate) const SIZE: usize = 16;
+
+    pub(crate) fn generation(&self) -> u32 {
+        match *self {
+            Self::Prepare { generation, .. }
+            | Self::Activated { generation }
+            | Self::Cancel { generation } => generation,
+        }
+    }
+
+    pub(crate) fn decode(frame: [u8; Self::SIZE]) -> Option<Self> {
+        let command = u32::from_le_bytes(frame[..4].try_into().unwrap());
+        let generation = u32::from_le_bytes(frame[4..8].try_into().unwrap());
+        match command {
+            1 => Some(Self::Prepare {
+                generation,
+                version: isize::try_from(i64::from_le_bytes(frame[8..].try_into().unwrap()))
+                    .ok()?,
+            }),
+            2 => Some(Self::Activated { generation }),
+            3 => Some(Self::Cancel { generation }),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn send(self) -> io::Result<()> {
+        use std::io::Write;
+        let generation = self.generation();
+        let (command, version) = match self {
+            Self::Prepare { version, .. } => (1u32, version as i64),
+            Self::Activated { .. } => (2, 0),
+            Self::Cancel { .. } => (3, 0),
+        };
+        let mut frame = [0; Self::SIZE];
+        frame[..4].copy_from_slice(&command.to_le_bytes());
+        frame[4..8].copy_from_slice(&generation.to_le_bytes());
+        frame[8..].copy_from_slice(&version.to_le_bytes());
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&frame)?;
+        stdout.flush()
+    }
+}
 
 pub fn open_history(profile: &Path) -> io::Result<std::process::Child> {
     open_history_at(profile, None)

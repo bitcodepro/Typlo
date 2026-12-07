@@ -39,7 +39,7 @@ tar = { version = "0.4", default-features = false }
 winit = { version = "0.30", optional = true, default-features = false }
 objc2 = "0.6"
 block2 = { version = "0.6", optional = true }
-objc2-core-foundation = { version = "0.3", default-features = false, optional = true }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFNumber"], optional = true }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGImage", "CGWindow"], optional = true }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "libc", "objc2-core-foundation", "NSPasteboard", "NSPasteboardItem", "NSRunningApplication",
