@@ -157,14 +157,18 @@ pub(super) fn notify(message: &str) {
 
 #[cfg(test)]
 #[test]
-fn writes_the_original_png_to_a_native_pasteboard() {
+fn copies_original_png_to_the_native_pasteboard_when_history_is_unavailable() {
     objc2::rc::autoreleasepool(|_| {
         let board = NSPasteboard::pasteboardWithUniqueName();
+        let profile = tempfile::tempdir().unwrap();
+        std::fs::create_dir(profile.path().join("history.sqlite3")).unwrap();
         let image = RgbaImage::from_pixel(2, 1, image::Rgba([8, 64, 240, 128]));
         let mut bytes = Cursor::new(Vec::new());
         image.write_to(&mut bytes, ImageFormat::Png).unwrap();
         let png = unsafe { NSPasteboardTypePNG };
-        copy_to(&board, bytes.get_ref(), png).unwrap();
+        assert!(crate::capture::remember(&image, profile.path()).is_err());
+        let export = copy_to(&board, bytes.get_ref(), png);
+        assert!(super::finish_capture(profile.path(), &image, export).unwrap());
         let actual = board.dataForType(png).unwrap().to_vec();
         assert_eq!(&actual, bytes.get_ref());
         assert_eq!(unix_history_view::image(&actual).unwrap(), image);

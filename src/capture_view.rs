@@ -49,16 +49,24 @@ pub fn run_capture(profile: PathBuf, destination: &str, shape: CaptureShape) -> 
     let Some(image) = platform::select_capture(shape)? else {
         return Ok(false);
     };
-    if to_file {
+    let export = if to_file {
         let Some(path) = platform::save_path(platform::NO_WINDOW)? else {
             return Ok(false);
         };
-        capture::remember(&image, &profile)?;
-        capture::write_jpeg(&image, &path)?;
+        capture::write_jpeg(&image, &path)
     } else {
-        capture::remember(&image, &profile)?;
-        // Copying only fills the clipboard. The editor has its own shortcut.
-        platform::publish_image(platform::NO_WINDOW, &image)?;
+        platform::publish_image(platform::NO_WINDOW, &image)
+    };
+    finish_capture(&profile, &image, export)
+}
+
+fn finish_capture(profile: &Path, image: &RgbaImage, export: io::Result<()>) -> io::Result<bool> {
+    export?;
+    if let Err(error) = capture::remember(image, profile) {
+        crate::runtime_log::write(
+            "WARN",
+            format_args!("Could not cache the exported screenshot for editing: {error}"),
+        );
     }
     Ok(true)
 }
@@ -1181,6 +1189,42 @@ fn from_pixel(point: Point, rect: Rect, image: &RgbaImage) -> Pos2 {
         rect.left() + point.x * rect.width() / image.width() as f32,
         rect.top() + point.y * rect.height() / image.height() as f32,
     )
+}
+
+#[cfg(test)]
+mod capture_export_tests {
+    use super::*;
+
+    #[test]
+    fn jpeg_export_succeeds_when_the_cache_cannot_be_written() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().join("unavailable-profile");
+        // A file in place of the profile makes the cache write fail on both platforms.
+        std::fs::write(&profile, b"").unwrap();
+        let image = RgbaImage::from_pixel(3, 2, image::Rgba([10, 40, 99, 255]));
+        assert!(capture::remember(&image, &profile).is_err());
+
+        let jpeg = directory.path().join("screenshot.jpg");
+        assert!(finish_capture(&profile, &image, capture::write_jpeg(&image, &jpeg)).unwrap());
+        assert_eq!(image::open(jpeg).unwrap().into_rgba8().dimensions(), (3, 2));
+    }
+
+    #[test]
+    fn failed_export_keeps_the_previous_screenshot_available_for_editing() {
+        let profile = tempfile::tempdir().unwrap();
+        let previous = RgbaImage::from_pixel(2, 1, image::Rgba([44, 55, 66, 255]));
+        capture::remember(&previous, profile.path()).unwrap();
+        let image = RgbaImage::from_pixel(1, 2, image::Rgba([11, 22, 33, 255]));
+        let missing_parent = profile.path().join("missing").join("screenshot.jpg");
+
+        let result = finish_capture(
+            profile.path(),
+            &image,
+            capture::write_jpeg(&image, &missing_parent),
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(capture::load_last(profile.path()).unwrap(), previous);
+    }
 }
 
 #[cfg(all(test, windows))]
