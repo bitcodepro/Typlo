@@ -1,6 +1,9 @@
 use super::AxEditor;
 #[cfg(feature = "gui")]
-use super::{AXUIElementCreateApplication, AXUIElementGetPid, Cf, input, status};
+use super::{
+    AXUIElementCopyAttributeValue, AXUIElementCreateApplication, AXUIElementGetPid, Cf, NULL,
+    input, status,
+};
 use crate::unix_clipboard::{DISMISS_HISTORY, HISTORY_PASTE_REPLY, history_command};
 #[cfg(feature = "gui")]
 use std::time::Instant;
@@ -245,10 +248,18 @@ impl History {
 
 #[cfg(feature = "gui")]
 #[derive(Debug, PartialEq, Eq)]
-struct HistoryTarget {
+struct HistoryTarget<T = Cf> {
     pid: i32,
-    window: Cf,
-    field: Cf,
+    window: HistoryWindow<T>,
+    field: Option<T>,
+    document: Option<T>,
+}
+
+#[cfg(feature = "gui")]
+#[derive(Debug, PartialEq, Eq)]
+enum HistoryWindow<T> {
+    Accessible(T),
+    WindowServer(u32),
 }
 
 #[cfg(feature = "gui")]
@@ -256,6 +267,60 @@ fn app_is_frontmost(pid: i32) -> bool {
     objc2_app_kit::NSWorkspace::sharedWorkspace()
         .frontmostApplication()
         .is_some_and(|app| app.processIdentifier() == pid)
+}
+
+#[cfg(feature = "gui")]
+fn focus_attribute(element: &Cf, attribute: &Cf) -> io::Result<Option<Cf>> {
+    let mut value = NULL;
+    let code = unsafe { AXUIElementCopyAttributeValue(element.get(), attribute.get(), &mut value) };
+    focus_attribute_available(code, !value.is_null())?
+        .then(|| Cf::take(value))
+        .transpose()
+}
+
+#[cfg(feature = "gui")]
+fn focus_attribute_available(code: i32, value_present: bool) -> io::Result<bool> {
+    match code {
+        0 => Ok(value_present),
+        // AttributeUnsupported, NotImplemented, NoValue.
+        -25205 | -25208 | -25212 => Ok(false),
+        -25211 => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "macOS Accessibility is disabled for Typlo",
+        )),
+        code => Err(io::Error::other(format!(
+            "macOS Accessibility returned {code}"
+        ))),
+    }
+}
+
+#[cfg(feature = "gui")]
+fn unique_visible_window(pid: i32) -> Option<u32> {
+    use objc2_core_foundation::{CFDictionary, CFNumber, CFString, CFType};
+    use objc2_core_graphics::{
+        CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowLayer, kCGWindowNumber,
+        kCGWindowOwnerPID,
+    };
+
+    let windows = CGWindowListCopyWindowInfo(
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
+        0,
+    )?;
+    // Core Graphics supplies an array of CF window dictionaries.
+    let windows = unsafe { windows.cast_unchecked::<CFType>() };
+    let mut candidates = windows.iter().filter_map(|window| {
+        let dictionary = window.downcast::<CFDictionary>().ok()?;
+        let dictionary = unsafe { dictionary.cast_unchecked::<CFType, CFType>() };
+        let number = |key: &CFString| dictionary.get(key)?.downcast::<CFNumber>().ok()?.as_i64();
+        if number(unsafe { kCGWindowOwnerPID })? != i64::from(pid)
+            || number(unsafe { kCGWindowLayer })? != 0
+        {
+            return None;
+        }
+        u32::try_from(number(unsafe { kCGWindowNumber })?).ok()
+    });
+    let window = candidates.next()?;
+    (window != 0 && candidates.next().is_none()).then_some(window)
 }
 
 #[cfg(feature = "gui")]
@@ -267,25 +332,50 @@ fn history_target(editor: &AxEditor, pid: i32) -> io::Result<HistoryTarget> {
     }
     let application = Cf::take(unsafe { AXUIElementCreateApplication(pid) })?;
     let focused_field = || {
-        editor
-            .read(&application, &editor.focus_attribute)
-            .or_else(|_| editor.read(&editor.system, &editor.focus_attribute))
-            .map_err(|error| io::Error::other(format!("Focused element: {error}")))
+        if let Some(field) = focus_attribute(&application, &editor.focus_attribute)? {
+            return Ok(Some(field));
+        }
+        focus_attribute(&editor.system, &editor.focus_attribute)
     };
     let field = focused_field()?;
-    if element_pid(&field)? != pid {
+    if let Some(field) = &field
+        && element_pid(field)? != pid
+    {
         return Err(crate::edit::paste_origin_changed());
     }
-    // The focused element's window is available even in apps that omit
-    // AXFocusedWindow on their application object.
-    let window = editor
-        .read(&field, &Cf::string("AXWindow")?)
-        .or_else(|_| editor.read(&application, &Cf::string("AXFocusedWindow")?))
-        .map_err(|error| io::Error::other(format!("Focused window: {error}")))?;
-    if element_pid(&window)? != pid || field != focused_field()? || !app_is_frontmost(pid) {
+    let mut ax_window = None;
+    if let Some(field) = &field {
+        ax_window = focus_attribute(field, &Cf::string("AXWindow")?)?;
+    }
+    if ax_window.is_none() {
+        ax_window = focus_attribute(&application, &Cf::string("AXFocusedWindow")?)?;
+    }
+    let (window, document) = if let Some(window) = ax_window {
+        if element_pid(&window)? != pid {
+            return Err(crate::edit::paste_origin_changed());
+        }
+        let document = if field.is_none() {
+            focus_attribute(&window, &Cf::string("AXDocument")?)?
+        } else {
+            None
+        };
+        (HistoryWindow::Accessible(window), document)
+    } else if let Some(window) = unique_visible_window(pid) {
+        (HistoryWindow::WindowServer(window), None)
+    } else {
+        return Err(io::Error::other(
+            "The foreground window could not be identified",
+        ));
+    };
+    if field != focused_field()? || !app_is_frontmost(pid) {
         return Err(crate::edit::paste_origin_changed());
     }
-    Ok(HistoryTarget { pid, window, field })
+    Ok(HistoryTarget {
+        pid,
+        window,
+        field,
+        document,
+    })
 }
 
 #[cfg(feature = "gui")]
@@ -376,6 +466,73 @@ fn only_the_original_foreground_app_dismisses_an_unfocused_history() {
         .unwrap();
     assert!(child.wait().unwrap().success());
     assert_eq!(commands, crate::unix_clipboard::DISMISS_HISTORY);
+}
+
+#[cfg(all(test, feature = "gui"))]
+#[test]
+fn unavailable_accessibility_attributes_are_distinct_from_disabled_access() {
+    assert!(!focus_attribute_available(-25205, false).unwrap());
+    assert!(!focus_attribute_available(-25208, false).unwrap());
+    assert!(!focus_attribute_available(-25212, false).unwrap());
+    assert!(focus_attribute_available(0, true).unwrap());
+    assert_eq!(
+        focus_attribute_available(-25211, false).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert!(focus_attribute_available(-25204, false).is_err());
+}
+
+#[cfg(all(test, feature = "gui"))]
+#[test]
+fn focused_window_can_be_verified_without_a_field() {
+    use crate::edit::verify_paste_target;
+    let target = |window, field, document| HistoryTarget {
+        pid: 7,
+        window,
+        field,
+        document,
+    };
+    let window = HistoryWindow::Accessible(0);
+    assert!(
+        verify_paste_target(
+            &target(HistoryWindow::Accessible(0), None, Some(2)),
+            &target(window, None, Some(2))
+        )
+        .is_ok()
+    );
+    assert!(
+        verify_paste_target(
+            &target(HistoryWindow::Accessible(0), None, Some(2)),
+            &target(HistoryWindow::Accessible(0), None, Some(3))
+        )
+        .is_err()
+    );
+    let original = target(HistoryWindow::WindowServer(12), None, None);
+    assert!(
+        verify_paste_target(
+            &original,
+            &target(HistoryWindow::WindowServer(12), None, None)
+        )
+        .is_ok()
+    );
+    assert!(
+        verify_paste_target(
+            &original,
+            &target(HistoryWindow::WindowServer(13), None, None)
+        )
+        .is_err()
+    );
+    let original = target(HistoryWindow::Accessible(0), Some(1), None);
+    assert!(
+        verify_paste_target(&original, &target(HistoryWindow::Accessible(0), None, None)).is_err()
+    );
+    assert!(
+        verify_paste_target(
+            &original,
+            &target(HistoryWindow::Accessible(0), Some(2), None)
+        )
+        .is_err()
+    );
 }
 
 #[cfg(all(test, feature = "gui"))]

@@ -289,6 +289,8 @@ pub fn run(profile: PathBuf, origin: Option<[u32; 2]>) -> Result<(), Box<dyn std
                 origin,
                 #[cfg(target_os = "macos")]
                 paste_result: None,
+                #[cfg(target_os = "macos")]
+                focus_seen: false,
                 move_up,
                 entries: Vec::new(),
                 viewer: None,
@@ -335,6 +337,8 @@ struct View {
     origin: Option<[u32; 2]>,
     #[cfg(target_os = "macos")]
     paste_result: Option<i64>,
+    #[cfg(target_os = "macos")]
+    focus_seen: bool,
     move_up: bool,
     entries: Vec<Entry>,
     viewer: Option<Viewer>,
@@ -513,7 +517,8 @@ impl View {
             Err(error) => {
                 crate::runtime_error!("Clipboard history could not paste: {error}");
                 self.status = format!("Could not paste into the original app: {error}.");
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                self.focus_seen = false;
+                focus_history(ctx);
             }
         }
     }
@@ -717,6 +722,7 @@ impl eframe::App for View {
                     #[cfg(target_os = "macos")]
                     {
                         self.paste_result = None;
+                        self.focus_seen = false;
                     }
                     self.origin = (pid != 0 && pid != std::process::id()).then_some([window, pid]);
                     self.focus_search = true;
@@ -751,6 +757,17 @@ impl eframe::App for View {
                 }
             }
             Err(_) => {}
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let focused = ui.input(|input| input.focused);
+            // The deliberate focus hand-off during a paste must be allowed.
+            // Any other switch risks reusing an origin from a different field.
+            if self.focus_seen && !focused && self.paste_result.is_none() && self.viewer.is_none() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+            self.focus_seen |= focused;
         }
         if self.refresh {
             self.refresh(ui.ctx());
