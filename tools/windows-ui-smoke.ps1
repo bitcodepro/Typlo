@@ -100,11 +100,11 @@ public static class TyploUiSmoke {
                 if (!SetThreadDesktop(desktop)) throw new Win32Exception();
                 IntPtr oldDpi = SetThreadDpiAwarenessContext(new IntPtr(-4));
                 try {
-                    CheckWindow(settings, desktop, name, "--screenshot-editor " + Quote(profile) + " file",
-                        "Typlo — Screenshot editor", null, checkHandle: editor => {
-                            CancelRetake(editor, cancelSave: false);
-                            CancelRetake(editor, cancelSave: true);
-                        });
+                    foreach (bool cancelSave in new[] { false, true }) {
+                        CheckWindow(settings, desktop, name, "--screenshot-editor " + Quote(profile) + " file",
+                            "Typlo — Screenshot editor", null,
+                            checkHandle: editor => CancelRetake(editor, cancelSave));
+                    }
                 } finally {
                     if (oldDpi != IntPtr.Zero) SetThreadDpiAwarenessContext(oldDpi);
                 }
@@ -114,7 +114,8 @@ public static class TyploUiSmoke {
         });
         probe.Start();
         probe.Join();
-        if (failure != null) throw new InvalidOperationException("Screenshot editor retake smoke failed", failure);
+        if (failure != null)
+            throw new InvalidOperationException("Screenshot editor retake smoke failed: " + failure.Message, failure);
     }
 
     static void CancelRetake(IntPtr editor, bool cancelSave) {
@@ -125,8 +126,10 @@ public static class TyploUiSmoke {
         int x = (int)Math.Round(40 * scale);
         int y = client.Bottom - (int)Math.Round(15 * scale);
         var point = new IntPtr((y << 16) | x);
+        var nearby = new IntPtr((y << 16) | (x - 1));
         var wait = Stopwatch.StartNew();
         do {
+            Post(editor, 0x0200, IntPtr.Zero, nearby);         // change position so Winit reports motion
             Post(editor, 0x0200, IntPtr.Zero, point);          // WM_MOUSEMOVE
             Post(editor, 0x0201, new IntPtr(1), point);         // WM_LBUTTONDOWN
             Post(editor, 0x0202, IntPtr.Zero, point);          // WM_LBUTTONUP
@@ -396,6 +399,8 @@ try {
 } catch {
     # Preserve renderer/startup errors when the private-desktop process exits.
     $failure = $_
+    $runtimeLog = Join-Path $profile 'logs/typlo.log'
+    if (Test-Path -LiteralPath $runtimeLog) { Get-Content -LiteralPath $runtimeLog -Tail 15 }
     $spec = [Diagnostics.ProcessStartInfo]::new((Resolve-Path -LiteralPath $Settings).Path)
     $spec.UseShellExecute = $false
     $spec.RedirectStandardError = $true
