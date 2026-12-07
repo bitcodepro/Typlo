@@ -126,7 +126,7 @@ impl Dictionary {
         })
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn write_migrated_settings(
         &self,
         previous: Option<&[u8]>,
