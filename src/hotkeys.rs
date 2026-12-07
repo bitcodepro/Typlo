@@ -487,6 +487,13 @@ mod tests {
         #[cfg(windows)]
         {
             assert!(drawing.matches(DrawingButton::Left, 1));
+            assert!(!drawing.matches(DrawingButton::Left, 2));
+            let ctrl_drawing = DrawingShortcut {
+                modifiers: 2,
+                ..drawing
+            };
+            assert!(ctrl_drawing.matches(DrawingButton::Left, 2));
+            assert!(!ctrl_drawing.matches(DrawingButton::Left, 1));
             assert!(!drawing.matches(DrawingButton::Left, 0));
             assert!(!drawing.matches(DrawingButton::Left, 3));
             assert!(!drawing.matches(DrawingButton::Right, 1));

@@ -717,10 +717,11 @@ fn write_clipboard(owner: HWND, buffers: Vec<(u32, Global)>) -> io::Result<u32> 
         }
         data.0 = null_mut();
     }
-    // Capture our sequence while another process is still excluded from writing.
-    let published = sequence();
+    // Closing the clipboard can publish additional Windows-provided formats.
+    // Use the completed write's sequence only while we still own the clipboard.
     drop(open);
-    if published == 0 || unsafe { GetClipboardOwner() } != owner {
+    let published = sequence();
+    if published == 0 || unsafe { GetClipboardOwner() } != owner || sequence() != published {
         return Err(clipboard_changed());
     }
     Ok(published)
@@ -1049,6 +1050,49 @@ impl Drop for Global {
 mod tests {
     use super::*;
     use image::Rgba;
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn history_text_publish_returns_the_completed_clipboard_sequence() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE,
+        };
+
+        // This test replaces the clipboard. Only run it in the hosted Windows VM.
+        if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        {
+            return;
+        }
+        let owner = unsafe {
+            CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!owner.is_null(), "{}", io::Error::last_os_error());
+        let result = (|| {
+            let published = publish(owner, &Clip::from_text("Typlo test entry"), false)?;
+            crate::edit::paste_if_clipboard_unchanged(published, sequence, || Ok(()))
+        })();
+        if let Ok(_open) = Open::new(owner)
+            && unsafe { GetClipboardOwner() } == owner
+        {
+            unsafe { EmptyClipboard() };
+        }
+        unsafe { DestroyWindow(owner) };
+        result.unwrap();
+    }
 
     #[test]
     fn images_survive_empty_text_and_invalid_file_formats() {
