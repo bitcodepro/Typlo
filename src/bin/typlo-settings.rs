@@ -155,14 +155,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(any(windows, target_os = "macos"))]
     if let Some(mode) = mode.as_deref() {
-        use typlo_rust::capture_view::{CaptureSource, RETAKE_PROBE_ARG};
-        let capture_source = |argument: Option<std::ffi::OsString>| {
-            if cfg!(windows) && argument.is_some_and(|arg| arg == RETAKE_PROBE_ARG) {
-                CaptureSource::CachedProbe
-            } else {
-                CaptureSource::Desktop
-            }
-        };
         if mode == "--capture" {
             let profile = ui_profile(args.next())?;
             let destination = args.next().unwrap_or_default();
@@ -171,22 +163,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 config::CaptureShape::Rectangle
             };
-            let report_cancel = args.next().is_some_and(|arg| arg == "--report-cancel");
-            let source = if report_cancel {
-                capture_source(args.next())
-            } else {
-                CaptureSource::Desktop
-            };
-            if !typlo_rust::capture_view::run_capture(
-                profile,
-                &destination.to_string_lossy(),
-                shape,
-                source,
-            )? && report_cancel
+            #[cfg(windows)]
             {
-                std::process::exit(typlo_rust::capture_view::CAPTURE_CANCELED);
+                return typlo_rust::capture_view::run_capture(
+                    profile,
+                    &destination.to_string_lossy(),
+                    shape,
+                );
             }
-            return Ok(());
+            #[cfg(target_os = "macos")]
+            {
+                let report_cancel = args.next().is_some_and(|arg| arg == "--report-cancel");
+                if !typlo_rust::capture_view::run_capture(
+                    profile,
+                    &destination.to_string_lossy(),
+                    shape,
+                )? && report_cancel
+                {
+                    std::process::exit(typlo_rust::capture_view::CAPTURE_CANCELED);
+                }
+                return Ok(());
+            }
         }
         if mode == "--clipboard-images" {
             let profile = ui_profile(args.next())?;
@@ -204,11 +201,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if mode == "--screenshot-editor" {
             let profile = ui_profile(args.next())?;
             let for_save = args.next().is_some_and(|arg| arg == "file");
-            return typlo_rust::capture_view::run_editor(
-                &profile,
-                for_save,
-                capture_source(args.next()),
-            );
+            return typlo_rust::capture_view::run_editor(&profile, for_save);
         }
     }
     if mode
