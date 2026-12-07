@@ -20,6 +20,9 @@ pub(super) type Window = Option<MainThreadMarker>;
 pub(super) const NO_WINDOW: Window = None;
 pub(super) const CAPTURE_SHAPES: &[CaptureShape] = &[CaptureShape::Rectangle];
 
+#[path = "macos_selector.rs"]
+mod selector;
+
 pub(super) fn select_capture(shape: CaptureShape) -> io::Result<Option<RgbaImage>> {
     if shape != CaptureShape::Rectangle {
         return Err(io::Error::new(
@@ -27,21 +30,7 @@ pub(super) fn select_capture(shape: CaptureShape) -> io::Result<Option<RgbaImage
             "Freehand capture requires Windows",
         ));
     }
-    let scratch = tempfile::tempdir()?;
-    let path = scratch.path().join("capture.png");
-    let status = Command::new("/usr/sbin/screencapture")
-        .args(["-i", "-t", "png"])
-        .arg(&path)
-        .status()?;
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) if status.success() => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound && status.success() => {
-            return Ok(None);
-        }
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => return Err(io::Error::other("macOS could not capture the screen")),
-    };
-    unix_history_view::image(&bytes).map(Some)
+    selector::select()
 }
 
 pub fn open_clipboard_images(profile: &Path, selected: Option<i64>) -> io::Result<Child> {
@@ -140,13 +129,15 @@ pub(super) fn window(_: &eframe::Frame) -> Window {
     MainThreadMarker::new()
 }
 
-pub(super) fn show_window(window: Window, visible: bool) {
-    if let Some(window) =
-        window.and_then(|main| NSApplication::sharedApplication(main).mainWindow())
+pub(super) fn hide_editor(frame: &eframe::Frame) {
+    use objc2_app_kit::NSView;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Some(RawWindowHandle::AppKit(handle)) =
+        frame.window_handle().ok().map(|handle| handle.as_raw())
     {
-        if visible {
-            window.orderFront(None);
-        } else {
+        // Winit owns this NSView and the handle is valid while the frame exists.
+        let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+        if let Some(window) = view.window() {
             window.orderOut(None);
         }
     }

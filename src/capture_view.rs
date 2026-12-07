@@ -9,7 +9,9 @@ use std::{
     collections::HashMap,
     io,
     path::{Path, PathBuf},
+    process::{Child, Command},
     sync::Arc,
+    time::Duration,
 };
 
 #[cfg(target_os = "macos")]
@@ -31,7 +33,9 @@ fn open_history(profile: &Path) -> io::Result<History> {
 
 type AppResult = Result<(), Box<dyn std::error::Error>>;
 
-pub fn run_capture(profile: PathBuf, destination: &str, shape: CaptureShape) -> AppResult {
+pub const CAPTURE_CANCELED: i32 = 2;
+
+pub fn run_capture(profile: PathBuf, destination: &str, shape: CaptureShape) -> io::Result<bool> {
     let to_file = match destination {
         "file" => true,
         "clipboard" => false,
@@ -39,23 +43,24 @@ pub fn run_capture(profile: PathBuf, destination: &str, shape: CaptureShape) -> 
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Unknown screenshot destination",
-            )
-            .into());
+            ));
         }
     };
     let Some(image) = platform::select_capture(shape)? else {
-        return Ok(());
+        return Ok(false);
     };
-    capture::remember(&image, &profile)?;
     if to_file {
-        if let Some(path) = platform::save_path(platform::NO_WINDOW)? {
-            capture::write_jpeg(&image, &path)?;
-        }
+        let Some(path) = platform::save_path(platform::NO_WINDOW)? else {
+            return Ok(false);
+        };
+        capture::remember(&image, &profile)?;
+        capture::write_jpeg(&image, &path)?;
     } else {
+        capture::remember(&image, &profile)?;
         // Copying only fills the clipboard. The editor has its own shortcut.
         platform::publish_image(platform::NO_WINDOW, &image)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 pub fn run_editor(profile: &Path, for_save: bool) -> AppResult {
@@ -185,6 +190,7 @@ fn run_image_editor(
                 texture: texture(&creation.egui_ctx, &image, "latest-screenshot"),
                 profile,
                 for_save,
+                retake: None,
                 gallery,
                 image,
                 caption,
@@ -259,6 +265,7 @@ impl Gallery {
 struct Editor {
     profile: PathBuf,
     for_save: bool,
+    retake: Option<Child>,
     gallery: Option<Gallery>,
     image: RgbaImage,
     caption: String,
@@ -351,19 +358,56 @@ impl Editor {
         output
     }
 
-    fn retake(&self, window: Window, shape: CaptureShape) -> io::Result<()> {
-        let executable = std::env::current_exe()?;
-        platform::show_window(window, false);
-        let result = std::process::Command::new(executable)
+    fn start_retake(
+        &mut self,
+        frame: &eframe::Frame,
+        context: &egui::Context,
+        shape: CaptureShape,
+    ) -> io::Result<()> {
+        let child = Command::new(std::env::current_exe()?)
             .arg("--capture")
             .arg(&self.profile)
             .arg(if self.for_save { "file" } else { "clipboard" })
             .arg(shape.arg())
-            .spawn();
-        if result.is_err() {
-            platform::show_window(window, true);
+            .arg("--report-cancel")
+            .spawn()?;
+        self.retake = Some(child);
+        platform::hide_editor(frame);
+        context.request_repaint_after(Duration::from_millis(50));
+        Ok(())
+    }
+
+    fn complete_retake(&mut self, context: &egui::Context, result: io::Result<bool>) {
+        match result {
+            Ok(true) => context.send_viewport_cmd(egui::ViewportCommand::Close),
+            result => {
+                if let Err(error) = result {
+                    self.status = error.to_string();
+                }
+                context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                context.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
         }
-        result.map(|_| ())
+    }
+}
+
+impl Drop for Editor {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.retake.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn retake_result(exit_code: Option<i32>) -> io::Result<bool> {
+    match exit_code {
+        Some(0) => Ok(true),
+        Some(CAPTURE_CANCELED) => Ok(false),
+        _ => Err(io::Error::other(tr(
+            "capture.failed",
+            "Could not capture the screen",
+        ))),
     }
 }
 
@@ -865,8 +909,31 @@ impl eframe::App for Editor {
         visuals.panel_fill.to_normalized_gamma_f32()
     }
 
+    fn logic(&mut self, context: &egui::Context, _: &mut eframe::Frame) {
+        let Some(child) = &mut self.retake else {
+            return;
+        };
+        let result = match child.try_wait() {
+            Ok(Some(status)) => retake_result(status.code()),
+            Ok(None) => {
+                context.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(error)
+            }
+        };
+        self.retake = None;
+        self.complete_retake(context, result);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         use egui::{Key, Modifiers};
+        if self.retake.is_some() {
+            return;
+        }
         #[cfg(windows)]
         if let Some(origin) = self
             .gallery
@@ -927,8 +994,8 @@ impl eframe::App for Editor {
                 }
             }
             if let Some(shape) = retake {
-                match self.retake(platform::window(frame), shape) {
-                    Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                match self.start_retake(frame, &context, shape) {
+                    Ok(()) => return,
                     Err(error) => self.status = error.to_string(),
                 }
             }
@@ -1156,6 +1223,7 @@ mod tests {
         let mut editor = Editor {
             profile: profile.path().to_owned(),
             for_save: false,
+            retake: None,
             gallery: Some(Gallery {
                 store,
                 ids: ids.into_iter().map(Entry::History).collect(),
@@ -1296,6 +1364,7 @@ mod width_field_tests {
         Editor {
             profile: profile.to_owned(),
             for_save: false,
+            retake: None,
             gallery: Some(Gallery {
                 store,
                 ids: ids.into_iter().map(Entry::History).collect(),
@@ -1320,6 +1389,43 @@ mod width_field_tests {
             view: View::default(),
             screenshot: false,
         }
+    }
+
+    #[test]
+    fn canceled_retake_restores_editor_with_its_annotations() {
+        let profile = tempfile::tempdir().unwrap();
+        let context = egui::Context::default();
+        let mut editor = gallery_editor(profile.path(), &context);
+        let original = editor.image.clone();
+        editor.commit(vec![Arc::new(Stroke {
+            tool: Tool::Pen,
+            color: [21, 50, 79],
+            width: 2.,
+            points: vec![Point { x: 0., y: 0. }],
+        })]);
+        let rendered = editor.rendered();
+        assert_ne!(rendered, original);
+
+        for exit in [Some(CAPTURE_CANCELED), Some(1), None] {
+            let output = context.run_ui(egui::RawInput::default(), |_| {
+                editor.complete_retake(&context, retake_result(exit));
+            });
+            let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+            assert!(commands.contains(&egui::ViewportCommand::Visible(true)));
+            assert!(!commands.contains(&egui::ViewportCommand::Close));
+            assert_eq!(editor.rendered(), rendered);
+            assert_eq!(editor.image, original);
+            assert_eq!(editor.index, 1);
+        }
+
+        let output = context.run_ui(egui::RawInput::default(), |_| {
+            editor.complete_retake(&context, retake_result(Some(0)));
+        });
+        assert!(
+            output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::Close)
+        );
     }
 
     fn key(key: egui::Key) -> egui::Event {

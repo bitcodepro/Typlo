@@ -7,7 +7,7 @@ Typlo is a desktop utility for fixing text typed in the wrong keyboard layout, c
 Download Typlo from [GitHub Releases](https://github.com/bitcodepro/Typlo/releases).
 
 - **Windows x64:** Run the installer, or extract the portable ZIP and open `Typlo.exe`.
-- **macOS Apple Silicon:** Extract the Mac archive, drag `Typlo.app` into Applications, and open it. In System Settings, allow Accessibility (also called Device Control and Data Access) and Input Monitoring for Typlo. Use the keyboard icon in the menu bar to open Settings.
+- **macOS Apple Silicon:** Extract the Mac archive, drag `Typlo.app` into Applications, and open it. In System Settings, allow Accessibility (also called Device Control and Data Access) and Input Monitoring for Typlo. For screenshot capture, allow Screen & System Audio Recording when macOS prompts. Use the keyboard icon in the menu bar to open Settings.
 
 ## Default shortcuts
 

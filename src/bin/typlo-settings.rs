@@ -163,11 +163,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 config::CaptureShape::Rectangle
             };
-            return typlo_rust::capture_view::run_capture(
+            let report_cancel = args.next().is_some_and(|arg| arg == "--report-cancel");
+            if !typlo_rust::capture_view::run_capture(
                 profile,
                 &destination.to_string_lossy(),
                 shape,
-            );
+            )? && report_cancel
+            {
+                std::process::exit(typlo_rust::capture_view::CAPTURE_CANCELED);
+            }
+            return Ok(());
         }
         if mode == "--clipboard-images" {
             let profile = ui_profile(args.next())?;

@@ -7,7 +7,7 @@ license = "MIT"
 
 [features]
 default = []
-gui = ["dep:eframe", "dep:arboard", "dep:image", "dep:raw-window-handle", "dep:winit",
+gui = ["dep:eframe", "dep:arboard", "dep:image", "dep:raw-window-handle", "dep:winit", "dep:block2", "dep:objc2-core-foundation", "dep:objc2-core-graphics",
     "windows/Graphics_Imaging", "windows/Media_Ocr", "windows/Security_Cryptography",
     "windows/Storage_Streams", "windows/Win32_System_WinRT"]
 
@@ -38,13 +38,16 @@ flate2 = "1"
 tar = { version = "0.4", default-features = false }
 winit = { version = "0.30", optional = true, default-features = false }
 objc2 = "0.6"
+block2 = { version = "0.6", optional = true }
+objc2-core-foundation = { version = "0.3", default-features = false, optional = true }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGImage", "CGWindow"], optional = true }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "libc", "objc2-core-foundation", "NSPasteboard", "NSPasteboardItem", "NSRunningApplication",
-    "NSAlert", "NSApplication", "NSEvent", "NSGraphicsContext", "NSImage", "NSWorkspace", "NSResponder", "NSStatusBar", "NSStatusItem", "NSStatusBarButton",
+    "NSAlert", "NSApplication", "NSBitmapImageRep", "NSCursor", "NSEvent", "NSGraphicsContext", "NSImage", "NSWorkspace", "NSResponder", "NSStatusBar", "NSStatusItem", "NSStatusBarButton",
     "NSButton", "NSControl", "NSView", "NSMenu", "NSMenuItem",
     "NSWindow", "NSPanel", "NSSavePanel", "NSScreen", "NSGraphics", "NSColor", "NSBezierPath",
 ] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSString", "NSObject", "NSTimer", "NSRunLoop", "NSNotification", "NSDictionary", "NSValue", "NSURL"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSDate", "NSString", "NSObject", "NSTimer", "NSRunLoop", "NSProcessInfo", "NSNotification", "NSDictionary", "NSValue", "NSURL"] }
 
 [target.'cfg(windows)'.dependencies]
 base64 = "0.22"
