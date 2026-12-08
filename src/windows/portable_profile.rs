@@ -1,23 +1,65 @@
 use std::{fs, io, os::windows::fs::MetadataExt, path::Path};
 
+const MIGRATION_LOCK: &str = "profile-migration.lock";
+const NOT_CONTENT_INDEXED: u32 = 0x2000;
+const REPARSE_POINT: u32 = 0x400;
+
 pub(super) fn prepare(profile: &Path) -> io::Result<()> {
-    if profile.try_exists()? {
-        return Ok(());
-    }
     let root = profile
         .parent()
         .ok_or_else(|| io::Error::other("Missing installation folder"))?;
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(root.join("profile-migration.lock"))?;
-    lock.lock()?;
-    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-        migrate(&Path::new(&base).join("Typlo-Rust"), profile)?;
+    if !profile.try_exists()? {
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(root.join(MIGRATION_LOCK))?;
+        lock.lock()?;
+        if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+            migrate(&Path::new(&base).join("Typlo-Rust"), profile)?;
+        }
+        fs::create_dir_all(profile)?;
     }
-    fs::create_dir_all(profile)
+    // The lock only guards the one-time migration; once the profile exists
+    // it is left over next to the executable.
+    let _ = fs::remove_file(root.join(MIGRATION_LOCK));
+    exclude_from_indexing(root);
+    Ok(())
+}
+
+/// Marks the installation folder and everything in it "not content indexed".
+/// Windows Search then leaves Typlo's databases, encrypted screenshots and
+/// logs alone, so its indexer (SearchProtocolHost) does not open them while
+/// Typlo writes, and security software has no access attempt to block. New
+/// files inherit the mark from their folder; every start marks files that
+/// were copied in or unpacked from an update.
+pub(super) fn exclude_from_indexing(root: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
+    fn mark(path: &Path, depth: usize) {
+        let Ok(metadata) = fs::symlink_metadata(path) else {
+            return;
+        };
+        let attributes = metadata.file_attributes();
+        // Links may point anywhere outside Typlo's folder.
+        if attributes & REPARSE_POINT != 0 {
+            return;
+        }
+        if attributes & NOT_CONTENT_INDEXED == 0 {
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            unsafe { SetFileAttributesW(wide.as_ptr(), attributes | NOT_CONTENT_INDEXED) };
+        }
+        if metadata.is_dir()
+            && depth < 8
+            && let Ok(items) = fs::read_dir(path)
+        {
+            for item in items.flatten() {
+                mark(&item.path(), depth + 1);
+            }
+        }
+    }
+    mark(root, 0);
 }
 
 fn migrate(source: &Path, destination: &Path) -> io::Result<()> {
@@ -112,6 +154,30 @@ mod tests {
         },
     };
 
+    #[test]
+    fn installation_is_excluded_from_search_indexing_and_lock_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("data");
+        fs::create_dir_all(profile.join("logs")).unwrap();
+        fs::write(profile.join("logs/typlo.log"), "x").unwrap();
+        fs::write(root.path().join(MIGRATION_LOCK), "").unwrap();
+        prepare(&profile).unwrap();
+        assert!(!root.path().join(MIGRATION_LOCK).exists());
+        for path in [
+            root.path().to_owned(),
+            profile.clone(),
+            profile.join("logs/typlo.log"),
+        ] {
+            let attributes = fs::metadata(&path).unwrap().file_attributes();
+            assert_ne!(attributes & NOT_CONTENT_INDEXED, 0, "{path:?}");
+        }
+        // Files created later inherit the mark from their folder.
+        fs::write(profile.join("logs/later.log"), "y").unwrap();
+        let attributes = fs::metadata(profile.join("logs/later.log"))
+            .unwrap()
+            .file_attributes();
+        assert_ne!(attributes & NOT_CONTENT_INDEXED, 0);
+    }
     #[test]
     fn portable_migration_preserves_data_and_rebases_received_file_paths() {
         let fixture = tempfile::tempdir().unwrap();
