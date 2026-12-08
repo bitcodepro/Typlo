@@ -12,22 +12,51 @@ pub(super) fn prepare(profile: &Path) -> io::Result<()> {
     let root = profile
         .parent()
         .ok_or_else(|| io::Error::other("Missing installation folder"))?;
-    if !profile.try_exists()? {
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(root.join(MIGRATION_LOCK))?;
-        lock.lock()?;
+    if profile.try_exists()? {
+        return Ok(());
+    }
+    // The lock only guards the one-time migration. A portable copy may share
+    // its folder with other programs, so only a lock file this process
+    // created is removed afterwards; an existing file is left alone.
+    let path = root.join(MIGRATION_LOCK);
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true);
+    let (lock, created) = match options.clone().create_new(true).open(&path) {
+        Ok(lock) => (lock, true),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (options.open(&path)?, false),
+        Err(error) => return Err(error),
+    };
+    lock.lock()?;
+    let result = (|| {
         if let Some(base) = std::env::var_os("LOCALAPPDATA") {
             migrate(&Path::new(&base).join("Typlo-Rust"), profile)?;
         }
-        fs::create_dir_all(profile)?;
+        if !profile.try_exists()? {
+            fs::create_dir_all(profile)?;
+            mark_not_indexed(profile)?;
+        }
+        Ok(())
+    })();
+    drop(lock);
+    if created {
+        let _ = fs::remove_file(&path);
     }
-    // The lock only guards the one-time migration; once the profile exists
-    // it is left over next to the executable.
-    let _ = fs::remove_file(root.join(MIGRATION_LOCK));
+    result
+}
+
+/// Sets the "not content indexed" mark on one file or folder. Files created
+/// in a marked folder inherit it.
+fn mark_not_indexed(path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
+    let attributes = fs::symlink_metadata(path)?.file_attributes();
+    if attributes & NOT_CONTENT_INDEXED != 0 {
+        return Ok(());
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    if unsafe { SetFileAttributesW(wide.as_ptr(), attributes | NOT_CONTENT_INDEXED) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(())
 }
 
@@ -98,6 +127,9 @@ fn migrate(source: &Path, destination: &Path) -> io::Result<()> {
         .parent()
         .ok_or_else(|| io::Error::other("Missing installation folder"))?;
     let staging = tempfile::tempdir_in(root)?;
+    // Mark the folder before anything is written, so Windows Search never
+    // sees the copied databases, even if the installation folder is indexed.
+    mark_not_indexed(staging.path())?;
     for name in ["history.sqlite3", "personal-words.sqlite3"] {
         let path = source.join(name);
         if path.is_file() {
@@ -189,7 +221,8 @@ mod tests {
         let attributes = |path: &Path| fs::metadata(path).unwrap().file_attributes();
         let (root_before, neighbour_before) = (attributes(root.path()), attributes(&neighbour));
         prepare(&profile).unwrap();
-        assert!(!root.path().join(MIGRATION_LOCK).exists());
+        // A lock file Typlo did not create may belong to another program.
+        assert!(root.path().join(MIGRATION_LOCK).exists());
         let (failed, first) = exclude_from_indexing(&profile);
         assert_eq!((failed, first.map(|(path, _)| path)), (0, None));
         for path in [
@@ -206,6 +239,20 @@ mod tests {
         assert_ne!(
             attributes(&profile.join("logs/later.log")) & NOT_CONTENT_INDEXED,
             0
+        );
+        // A new profile is marked as soon as it is created, and the lock this
+        // process created for it is removed; the other one stays.
+        let fresh = tempfile::tempdir().unwrap();
+        let fresh_profile = fresh.path().join("data");
+        prepare(&fresh_profile).unwrap();
+        assert_ne!(attributes(&fresh_profile) & NOT_CONTENT_INDEXED, 0);
+        assert!(!fresh.path().join(MIGRATION_LOCK).exists());
+        let shared = tempfile::tempdir().unwrap();
+        fs::write(shared.path().join(MIGRATION_LOCK), "other").unwrap();
+        prepare(&shared.path().join("data")).unwrap();
+        assert_eq!(
+            fs::read_to_string(shared.path().join(MIGRATION_LOCK)).unwrap(),
+            "other"
         );
         // A missing profile is reported, not ignored.
         let (failed, first) = exclude_from_indexing(&root.path().join("missing"));
@@ -240,6 +287,12 @@ mod tests {
         history.pin(id, true).unwrap();
 
         migrate(&old, &data).unwrap();
+        // The staging folder was marked before the copies were written, so
+        // the published profile and its databases arrive already excluded.
+        for path in [data.clone(), data.join("history.sqlite3")] {
+            let attributes = fs::metadata(&path).unwrap().file_attributes();
+            assert_ne!(attributes & NOT_CONTENT_INDEXED, 0, "{path:?}");
+        }
         assert_eq!(config::load(&data).unwrap().history_items, 73);
         assert_eq!(lan_clipboard::invite(&data).unwrap(), identity);
         assert_eq!(
