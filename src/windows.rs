@@ -998,6 +998,16 @@ fn run_resident(
     if !probe && !measured {
         portable_profile::prepare(profile)?;
         crate::runtime_log::initialize(profile, "resident");
+        let (failed, first) = portable_profile::exclude_from_indexing(profile);
+        if let Some((path, error)) = first {
+            crate::runtime_log::write(
+                "WARN",
+                format_args!(
+                    "Could not exclude {failed} data item(s) from Windows Search indexing; first: {}: {error}",
+                    path.display()
+                ),
+            );
+        }
     }
     let _session =
         (!probe && !measured).then(|| crate::runtime_log::ResidentSession::start(profile));
