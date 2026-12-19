@@ -1610,6 +1610,10 @@ impl Window {
             .into();
             return Ok(());
         }
+        if crate::windows::lan_session().is_none() {
+            self.status = tr("rust.lan.manual", "Click Connect on both computers after starting Typlo. Send items with ↗ in history. Disconnect keeps the pairing.").into();
+            return Ok(());
+        }
         let child = std::process::Command::new(
             std::env::current_exe()?.with_file_name(crate::windows::update::RESIDENT_EXE),
         )
@@ -1709,7 +1713,7 @@ impl Window {
                     ui.spinner();
                     ui.label(tr(
                         "rust.lan.awaitingPull",
-                        "The other computer is not reachable. It will pick up the entry when it connects…",
+                        "Waiting for a reverse connection…",
                     ))
                     .on_hover_text(&job.error);
                     if ui.small_button(tr("cancel", "Cancel")).clicked()

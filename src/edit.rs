@@ -257,14 +257,14 @@ impl<T: Clone + Eq> Session<T> {
         else {
             return Ok(None);
         };
+        // The verified space is the right boundary, even before an existing word.
         if !boundary(
             range
                 .start
                 .checked_sub(1)
                 .and_then(|i| before.document.get(i))
                 .copied(),
-        ) || !boundary(before.document.get(range.end).copied())
-        {
+        ) {
             return Ok(None);
         }
         let Some((mut result, target)) = suggest(token)? else {
@@ -552,6 +552,30 @@ mod tests {
                     .unwrap(),
                 None
             );
+        }
+    }
+
+    #[test]
+    fn correcting_before_an_existing_word_preserves_the_word_and_undo() {
+        for separator in [' ', '\u{a0}'] {
+            let mut editor = Model::new();
+            let mut session = Session::default();
+            let original = format!("🙂 ghbdtn{separator}world");
+            editor.state.document = original.encode_utf16().collect();
+            editor.state.selection = 10..10;
+            assert_eq!(
+                session
+                    .correct_word(&mut editor, "ghbdtn ", |_| Ok(Some((
+                        "привет".into(),
+                        Language::Ru
+                    ))))
+                    .unwrap(),
+                Some(Language::Ru)
+            );
+            assert_eq!(editor.text(), format!("🙂 привет{separator}world"));
+            assert_eq!(editor.state.selection, 10..10);
+            assert!(session.undo(&mut editor).unwrap());
+            assert_eq!(editor.text(), original);
         }
     }
 
