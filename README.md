@@ -26,7 +26,7 @@ Open **Settings** from the Typlo tray or menu-bar icon to customize shortcuts an
 
 ## Share on a local network (Windows)
 
-1. Open **Settings → Computers** on both PCs. Show a pairing code on one and enter it on the other within two minutes. If discovery is blocked, enter the other PC’s private IPv4 address.
+1. Open **Settings → Computers** on both PCs. Show a pairing code on one and enter it on the other within two minutes. If discovery is blocked, enter the other PC’s private IPv4 address. If only one PC saved the pairing, select **New code for the same computer** on that PC and enter it on the other.
 2. Click **Connect** on both PCs. Use **Check connection** to verify the other PC is ready.
 3. Send a message from **Computers** or press **Ctrl + Shift + V** and select **↗** beside a text, image or file. The recipient finds it in Typlo history. Files are saved in **Received files**.
 

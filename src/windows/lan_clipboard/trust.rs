@@ -185,25 +185,39 @@ pub(super) fn parse_address(address: &str) -> io::Result<Option<Ipv4Addr>> {
 }
 
 pub(super) fn save_peer(profile: &Path, peer: &Peer) -> io::Result<()> {
-    write_peer(profile, peer, true)
+    stage_peer(profile, peer)?
+        .persist(profile.join(PEER))
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Validate and flush the candidate before confirming. Until commit the
+/// normal peer lookup cannot see it, and dropping the file aborts the write.
+pub(super) struct StagedPeer(tempfile::NamedTempFile);
+
+impl StagedPeer {
+    pub(super) fn prepare(profile: &Path, peer: &Peer) -> io::Result<Self> {
+        stage_peer(profile, peer).map(Self)
+    }
+
+    pub(super) fn commit(self, profile: &Path) -> io::Result<()> {
+        self.0
+            .persist_noclobber(profile.join(PEER))
+            .map_err(|error| error.error)?;
+        Ok(())
+    }
 }
 
 pub(super) fn save_new_peer(profile: &Path, peer: &Peer) -> io::Result<()> {
-    write_peer(profile, peer, false)
+    StagedPeer::prepare(profile, peer)?.commit(profile)
 }
 
-fn write_peer(profile: &Path, peer: &Peer, replace: bool) -> io::Result<()> {
+fn stage_peer(profile: &Path, peer: &Peer) -> io::Result<tempfile::NamedTempFile> {
     peer.roots()?;
     let mut file = tempfile::NamedTempFile::new_in(profile)?;
     serde_json::to_writer(&mut file, peer).map_err(io::Error::other)?;
     file.as_file().sync_all()?;
-    if replace {
-        file.persist(profile.join(PEER))
-    } else {
-        file.persist_noclobber(profile.join(PEER))
-    }
-    .map_err(|error| error.error)?;
-    Ok(())
+    Ok(file)
 }
 
 pub fn unpair(profile: &Path) -> io::Result<()> {

@@ -137,7 +137,7 @@ impl Settings {
 
     pub fn show(&mut self, ui: &mut egui::Ui, profile: &Path) {
         self.poll(profile);
-        if self.paired {
+        if self.paired && self.local_code.is_none() {
             self.connection(ui, profile);
         } else {
             self.pairing(ui, profile);
@@ -167,6 +167,26 @@ impl Settings {
         );
     }
 
+    fn show_code_button(&mut self, ui: &mut egui::Ui, profile: &Path) {
+        let label = if self.paired {
+            tr("rust.lan.repeatCode", "New code for the same computer")
+        } else {
+            tr("rust.lan.showCode", "Show pairing code")
+        };
+        if ui.button(label).clicked() {
+            match pairing::Invitation::open() {
+                Ok(invite) => {
+                    self.local_code = Some(invite.code());
+                    let profile = profile.to_owned();
+                    self.run(ui, Action::Pair, move |cancel| {
+                        invite.accept(&profile, cancel).map(|()| String::new())
+                    });
+                }
+                Err(error) => self.status = error.to_string(),
+            }
+        }
+    }
+
     fn pairing(&mut self, ui: &mut egui::Ui, profile: &Path) {
         ui.label(tr(
             "rust.lan.oneCode",
@@ -190,21 +210,9 @@ impl Settings {
             return;
         }
         ui.add_enabled_ui(self.task.is_none(), |ui| {
-            if ui
-                .button(tr("rust.lan.showCode", "Show pairing code"))
-                .clicked()
-            {
-                match pairing::Invitation::open() {
-                    Ok(invite) => {
-                        self.local_code = Some(invite.code());
-                        let profile = profile.to_owned();
-                        self.run(ui, Action::Pair, move |cancel| {
-                            invite.accept(&profile, cancel).map(|()| String::new())
-                        });
-                        return;
-                    }
-                    Err(error) => self.status = error.to_string(),
-                }
+            self.show_code_button(ui, profile);
+            if self.local_code.is_some() {
+                return;
             }
             ui.separator();
             ui.label(tr("rust.lan.otherCode", "Other computer’s code"));
@@ -309,6 +317,7 @@ impl Settings {
                         Err(error) => error.to_string(),
                     };
                 }
+                self.show_code_button(ui, profile);
                 if ui.button(tr("rust.lan.forget", "Unpair")).clicked() {
                     match lan_clipboard::unpair(profile) {
                         Ok(()) => {
