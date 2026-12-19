@@ -24,6 +24,9 @@ pub use trust::{invite, pair, paired_address, set_address, unpair};
 pub const PORT: u16 = 49237;
 const QUERY: &[u8; 8] = b"TYPCF001";
 const OFFER: &[u8; 8] = b"TYPCF003";
+// v0.1.44 echoes all 16 nonce bytes verbatim and uses QUERY for both
+// discovery and offers. Mark our passive queries, leaving 96 random bits.
+const PASSIVE: &[u8; 4] = b"INFO";
 const ANSWER: &[u8; 8] = b"TYPCF002";
 const DISCOVERY_PACKET: usize = 88;
 const HANDSHAKE: Duration = Duration::from_secs(3);
@@ -130,6 +133,7 @@ fn listen(
     let mut active: Option<(JoinHandle<()>, Ipv4Addr, Arc<AtomicBool>)> = None;
     let mut cooldown: HashMap<Ipv4Addr, Instant> = HashMap::new();
     let mut puller: Option<(JoinHandle<()>, Instant)> = None;
+    let mut legacy = None;
     while !stop.load(Ordering::Acquire) {
         // The paired computer searches for this one when it has something to
         // send. If it cannot connect here, it waits for this computer to
@@ -143,7 +147,11 @@ fn listen(
         }) {
             let _ = puller.take().expect("finished pull").0.join();
         }
-        if let Some(ip) = searching
+        let authenticated = active
+            .as_ref()
+            .is_some_and(|(_, _, flag)| flag.load(Ordering::Acquire));
+        let request = reverse_request(&mut legacy, searching, authenticated, Instant::now());
+        if let Some(ip) = request
             && puller.is_none()
         {
             let profile = profile.to_owned();
@@ -197,13 +205,42 @@ fn listen(
     Ok(())
 }
 
-/// Ordinary discovery must never trigger an outbound connection. Only an
-/// explicit pending transfer can ask for a single reverse connection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReverseRequest {
+    Offer(Ipv4Addr),
+    Legacy(Ipv4Addr),
+}
+
+// An unmarked v0.1.44 query may precede a direct send. Give that connection
+// priority, then allow one pull as the old listener did. Never poll a peer.
+fn reverse_request(
+    pending: &mut Option<(Ipv4Addr, Instant)>,
+    request: Option<ReverseRequest>,
+    authenticated: bool,
+    now: Instant,
+) -> Option<Ipv4Addr> {
+    if let Some(ReverseRequest::Offer(ip)) = request {
+        *pending = None;
+        return Some(ip);
+    }
+    if authenticated {
+        *pending = None;
+        return None;
+    }
+    if let Some(ReverseRequest::Legacy(ip)) = request {
+        pending.get_or_insert((ip, now + PULL_DEBOUNCE));
+    }
+    if pending.is_some_and(|(_, due)| now >= due) {
+        return pending.take().map(|(ip, _)| ip);
+    }
+    None
+}
+
 fn respond_to_discovery(
     socket: &UdpSocket,
     identity: &[u8; 32],
     peer: &[u8; 32],
-) -> Option<Ipv4Addr> {
+) -> Option<ReverseRequest> {
     let mut searching = None;
     let mut message = [0; DISCOVERY_PACKET + 1];
     for _ in 0..16 {
@@ -217,7 +254,9 @@ fn respond_to_discovery(
             && &message[56..88] == peer
         {
             if &message[..8] == OFFER {
-                searching = Some(*address.ip());
+                searching = Some(ReverseRequest::Offer(*address.ip()));
+            } else if &message[8..12] != PASSIVE && searching.is_none() {
+                searching = Some(ReverseRequest::Legacy(*address.ip()));
             }
             message[..8].copy_from_slice(ANSWER);
             let _ = socket.send_to(&message[..DISCOVERY_PACKET], address);
@@ -231,29 +270,45 @@ struct Discovery {
     probes: usize,
 }
 
-fn discover(identity: &Identity, peer: &Peer, kind: &[u8; 8]) -> io::Result<Discovery> {
+fn discovery_packet(
+    identity: &Identity,
+    peer: &Peer,
+    kind: &[u8; 8],
+) -> io::Result<[u8; DISCOVERY_PACKET]> {
     let mut message = [0; DISCOVERY_PACKET];
     message[..8].copy_from_slice(kind);
     let rng = rustls::crypto::ring::default_provider();
     rng.secure_random
         .fill(&mut message[8..24])
         .map_err(|_| io::Error::other("Could not generate a discovery nonce"))?;
+    if kind == QUERY {
+        message[8..12].copy_from_slice(PASSIVE);
+    }
     message[24..56].copy_from_slice(&fingerprint(&peer.certificate));
     message[56..88].copy_from_slice(&fingerprint(&identity.certificate));
-    let adapters = adapters::broadcasts();
+    Ok(message)
+}
+
+fn discover(identity: &Identity, peer: &Peer, kind: &[u8; 8]) -> io::Result<Discovery> {
+    let adapters = adapters::broadcasts().unwrap_or_default();
+    let destinations = adapters
+        .into_iter()
+        .chain([(Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST)]);
+    discover_on(discovery_packet(identity, peer, kind)?, destinations, PORT)
+}
+
+fn discover_on(
+    mut message: [u8; DISCOVERY_PACKET],
+    destinations: impl IntoIterator<Item = (Ipv4Addr, Ipv4Addr)>,
+    port: u16,
+) -> io::Result<Discovery> {
     let mut sockets = Vec::new();
     let mut last_error = None;
-    for (source, destination) in adapters
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .copied()
-        .chain([(Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST)])
-    {
+    for (source, destination) in destinations {
         match UdpSocket::bind((source, 0)).and_then(|socket| {
             socket.set_broadcast(true)?;
             socket.set_nonblocking(true)?;
-            socket.send_to(&message, (destination, PORT))?;
+            socket.send_to(&message, (destination, port))?;
             Ok(socket)
         }) {
             Ok(socket) => sockets.push(socket),
@@ -261,9 +316,7 @@ fn discover(identity: &Identity, peer: &Peer, kind: &[u8; 8]) -> io::Result<Disc
         }
     }
     if sockets.is_empty() {
-        return Err(last_error
-            .or_else(|| adapters.err())
-            .unwrap_or_else(|| invalid("No usable LAN interface")));
+        return Err(last_error.unwrap_or_else(|| invalid("No usable LAN interface")));
     }
     message[..8].copy_from_slice(ANSWER);
     let mut buffer = [0; DISCOVERY_PACKET + 1];
@@ -277,7 +330,7 @@ fn discover(identity: &Identity, peer: &Peer, kind: &[u8; 8]) -> io::Result<Disc
             for _ in 0..8 {
                 match socket.recv_from(&mut buffer) {
                     Ok((DISCOVERY_PACKET, SocketAddr::V4(address)))
-                        if address.port() == PORT
+                        if address.port() == port
                             && local_address(*address.ip())
                             && buffer[..DISCOVERY_PACKET] == message =>
                     {
@@ -354,10 +407,10 @@ fn send(
 
 /// Lets the paired computer know that an entry is waiting for it: it answers
 /// the search by connecting here and picking the entry up.
-pub(super) fn announce(profile: &Path) -> io::Result<()> {
+pub(super) fn announce(profile: &Path, kind: &[u8; 8]) -> io::Result<bool> {
     let peer =
         Peer::load(profile)?.ok_or_else(|| invalid("Pair the other computer in Settings"))?;
-    discover(&Identity::load(profile)?, &peer, OFFER).map(drop)
+    discover(&Identity::load(profile)?, &peer, kind).map(|reply| !reply.addresses.is_empty())
 }
 
 /// Marks an error that happened before any connection to the paired computer,
@@ -961,8 +1014,12 @@ mod tests {
         let receiver = fingerprint(&Peer::load(pair.sender.path()).unwrap().unwrap().certificate);
         let cancelled = AtomicBool::new(false);
         thread::scope(|scope| {
-            let offer =
-                scope.spawn(|| jobs::offer_for_test(pair.sender.path(), id, receiver, &cancelled));
+            let offer = scope.spawn(|| {
+                jobs::offer_for_test(pair.sender.path(), id, receiver, &cancelled, |kind| {
+                    assert_eq!(kind, OFFER);
+                    Ok(true)
+                })
+            });
             let until = Instant::now() + Duration::from_secs(5);
             while jobs::pending(pair.sender.path(), &receiver)
                 .unwrap()
@@ -988,6 +1045,83 @@ mod tests {
         let (pulled, served) = pull(&pair);
         assert!(!pulled.unwrap(), "a delivered entry is not offered again");
         served.unwrap();
+    }
+
+    #[test]
+    fn cancellation_discards_the_offer_without_legacy_retry() {
+        let profile = tempfile::tempdir().unwrap();
+        let cancelled = AtomicBool::new(false);
+        let mut sent = Vec::new();
+        let result = jobs::offer_for_test(profile.path(), 17, [42; 32], &cancelled, |kind| {
+            sent.push(*kind);
+            cancelled.store(true, Ordering::Release);
+            Ok(false)
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(sent, [*OFFER]);
+        assert!(jobs::pending(profile.path(), &[42; 32]).unwrap().is_none());
+    }
+
+    #[test]
+    fn legacy_receiver_can_pull_after_ignoring_the_modern_offer() {
+        let pair = Paired::new();
+        let profile = pair.sender.path();
+        let local = Identity::load(profile).unwrap();
+        let peer = Peer::load(profile).unwrap().unwrap();
+        let receiver = fingerprint(&peer.certificate);
+        let sender = fingerprint(&local.certificate);
+        let mut history = History::open(profile).unwrap();
+        history
+            .store(
+                &Clip::from_text("mixed versions"),
+                Limits::from_config(&crate::config::Config::default()),
+            )
+            .unwrap();
+        let id = history.list(0).unwrap()[0].id;
+        let legacy = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        legacy
+            .set_read_timeout(Some(Duration::from_secs(6)))
+            .unwrap();
+        let port = legacy.local_addr().unwrap().port();
+        let started = Instant::now();
+        thread::scope(|scope| {
+            let receiver_thread = scope.spawn(|| {
+                // v0.1.44 ignores the modern offer. Match its header, size,
+                // fingerprints, nonce echo and two-second pull delay.
+                let mut packet = [0; 89];
+                let (size, _) = legacy.recv_from(&mut packet).unwrap();
+                assert_eq!(size, 88);
+                assert_eq!(&packet[..8], b"TYPCF003");
+                let (size, from) = legacy.recv_from(&mut packet).unwrap();
+                assert!(started.elapsed() >= Duration::from_secs(2));
+                assert_eq!(size, 88);
+                assert_eq!(&packet[..8], b"TYPCF001");
+                assert_eq!(packet[24..56], receiver);
+                assert_eq!(packet[56..88], sender);
+                packet[..8].copy_from_slice(b"TYPCF002");
+                legacy.send_to(&packet[..size], from).unwrap();
+                thread::sleep(Duration::from_secs(2));
+                let (pulled, served) = pull(&pair);
+                served.unwrap();
+                assert!(pulled.unwrap());
+            });
+            let mut notifications = Vec::new();
+            jobs::offer_for_test(profile, id, receiver, &AtomicBool::new(false), |kind| {
+                assert!(jobs::pending(profile, &receiver)?.is_some());
+                notifications.push(*kind);
+                let reply = discover_on(
+                    discovery_packet(&local, &peer, kind)?,
+                    [(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST)],
+                    port,
+                )?;
+                Ok(!reply.addresses.is_empty())
+            })
+            .unwrap();
+            receiver_thread.join().unwrap();
+            assert_eq!(notifications, [*OFFER, *QUERY]);
+        });
+        assert_eq!(pair.receive_clip(Kind::Text).text(), "mixed versions");
+        assert!(jobs::pending(profile, &receiver).unwrap().is_none());
     }
 
     #[test]
@@ -1213,7 +1347,8 @@ mod tests {
         let address = responder.local_addr().unwrap();
         let mut packet = [0; DISCOVERY_PACKET];
         packet[..8].copy_from_slice(QUERY);
-        packet[8..24].fill(42);
+        packet[8..12].copy_from_slice(PASSIVE);
+        packet[12..24].fill(42);
         packet[24..56].fill(1);
         requester.send_to(&packet, address).unwrap();
         packet[56..88].fill(2);
@@ -1231,7 +1366,29 @@ mod tests {
         requester.send_to(&packet, address).unwrap();
         assert_eq!(
             respond_to_discovery(&responder, &[1; 32], &[2; 32]),
+            Some(ReverseRequest::Offer(Ipv4Addr::LOCALHOST))
+        );
+        packet[..8].copy_from_slice(b"TYPCF001");
+        packet[8..24].fill(42);
+        requester.send_to(&packet, address).unwrap();
+        let legacy = respond_to_discovery(&responder, &[1; 32], &[2; 32]);
+        assert_eq!(legacy, Some(ReverseRequest::Legacy(Ipv4Addr::LOCALHOST)));
+        let mut pending = None;
+        let now = Instant::now();
+        assert_eq!(reverse_request(&mut pending, legacy, false, now), None);
+        assert_eq!(reverse_request(&mut pending, None, true, now), None);
+        assert_eq!(
+            reverse_request(&mut pending, None, false, now + PULL_DEBOUNCE),
+            None
+        );
+        assert_eq!(reverse_request(&mut pending, legacy, false, now), None);
+        assert_eq!(
+            reverse_request(&mut pending, None, false, now + PULL_DEBOUNCE),
             Some(Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(
+            reverse_request(&mut pending, None, false, now + PULL_DEBOUNCE * 2),
+            None
         );
     }
 

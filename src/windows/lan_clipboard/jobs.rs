@@ -1,4 +1,4 @@
-use super::{Peer, announce, fingerprint, invalid, send};
+use super::{OFFER, Peer, QUERY, announce, fingerprint, invalid, send};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -273,8 +273,12 @@ pub fn run(profile: &Path, entry: i64, retry: bool) -> io::Result<()> {
         {
             job.phase = Phase::Waiting;
             job.error = error.to_string();
-            write(&directory, "status.json", &job)
-                .and_then(|()| wait_for_pull(&directory, &mut job, &cancelled))
+            write(&directory, "status.json", &job).and_then(|()| {
+                wait_for_pull(&directory, &mut job, &cancelled, |kind| {
+                    super::require_session(session)?;
+                    announce(profile, kind)
+                })
+            })
         }
         result => result,
     };
@@ -300,7 +304,12 @@ pub fn run(profile: &Path, entry: i64, retry: bool) -> io::Result<()> {
 
 /// Offers the entry to the paired computer until it picks it up, the user
 /// cancels, or [`PULL_WAIT`] passes.
-fn wait_for_pull(directory: &Path, job: &mut Job, cancelled: &AtomicBool) -> io::Result<()> {
+fn wait_for_pull(
+    directory: &Path,
+    job: &mut Job,
+    cancelled: &AtomicBool,
+    mut notify: impl FnMut(&[u8; 8]) -> io::Result<bool>,
+) -> io::Result<()> {
     let pending = Pending {
         entry: job.entry,
         transfer: job.transfer,
@@ -310,13 +319,13 @@ fn wait_for_pull(directory: &Path, job: &mut Job, cancelled: &AtomicBool) -> io:
     let state_path = directory.join("pull-state.json");
     let _ = fs::remove_file(&state_path);
     write(directory, "pull.json", &pending)?;
-    let deadline = Instant::now() + PULL_WAIT;
-    // One reverse offer per explicit Send. Never poll the network while idle.
-    if !cancelled.load(Ordering::Acquire)
-        && let Some(profile) = directory.parent()
-    {
-        let _ = announce(profile);
-    }
+    let started = Instant::now();
+    let deadline = started + PULL_WAIT;
+    // v0.1.44 ignores OFFER. If nobody acknowledged it, allow one QUERY
+    // after its previous discovery pull has had time to leave the debounce
+    // window. A modern peer never pulls in response to this passive query.
+    let mut legacy_at = (!cancelled.load(Ordering::Acquire) && matches!(notify(OFFER), Ok(false)))
+        .then_some(started + super::PULL_DEBOUNCE + Duration::from_millis(500));
     let result = loop {
         if cancelled.load(Ordering::Acquire) {
             break Err(io::Error::new(
@@ -327,6 +336,7 @@ fn wait_for_pull(directory: &Path, job: &mut Job, cancelled: &AtomicBool) -> io:
         if let Ok(Some(state)) = read::<PullState>(&state_path)
             && state.attempt == job.attempt
         {
+            legacy_at = None;
             if state.finished && state.error.is_empty() {
                 break Ok(());
             }
@@ -342,6 +352,10 @@ fn wait_for_pull(directory: &Path, job: &mut Job, cancelled: &AtomicBool) -> io:
                     break Err(error);
                 }
             }
+        }
+        if legacy_at.is_some_and(|due| Instant::now() >= due) && Instant::now() < deadline {
+            legacy_at = None;
+            let _ = notify(QUERY);
         }
         let timeout = if job.phase == Phase::Sending {
             super::TRANSFER
@@ -367,6 +381,7 @@ pub(super) fn offer_for_test(
     entry: i64,
     peer: [u8; 32],
     cancelled: &AtomicBool,
+    notify: impl FnMut(&[u8; 8]) -> io::Result<bool>,
 ) -> io::Result<()> {
     let directory = root(profile);
     fs::create_dir_all(&directory)?;
@@ -384,7 +399,7 @@ pub(super) fn offer_for_test(
         peer,
     };
     write(&directory, "status.json", &job)?;
-    wait_for_pull(&directory, &mut job, cancelled)
+    wait_for_pull(&directory, &mut job, cancelled, notify)
 }
 
 #[cfg(test)]
