@@ -81,7 +81,7 @@ pub fn status(profile: &Path) -> io::Result<Option<Job>> {
 }
 
 /// How long an undelivered entry waits for the other computer to pick it up.
-const PULL_WAIT: Duration = Duration::from_secs(8);
+pub(super) const PULL_WAIT: Duration = Duration::from_secs(8);
 
 /// An entry the paired computer may pick up with a pull request.
 #[derive(Clone, Serialize, Deserialize)]

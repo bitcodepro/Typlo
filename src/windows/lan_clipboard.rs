@@ -133,15 +133,14 @@ fn listen(
     let mut active: Option<(JoinHandle<()>, Ipv4Addr, Arc<AtomicBool>)> = None;
     let mut cooldown: HashMap<Ipv4Addr, Instant> = HashMap::new();
     let mut puller: Option<(JoinHandle<()>, Instant)> = None;
-    let mut legacy = None;
+    let mut pulls = PullQueue::default();
     while !stop.load(Ordering::Acquire) {
         // The paired computer searches for this one when it has something to
         // send. If it cannot connect here, it waits for this computer to
         // connect to it and pick the entry up.
-        let searching = discovery
-            .as_ref()
-            .ok()
-            .and_then(|socket| respond_to_discovery(socket, &identity, &peer_fingerprint));
+        if let Ok(socket) = &discovery {
+            respond_to_discovery(socket, &identity, &peer_fingerprint, &mut pulls);
+        }
         if puller.as_ref().is_some_and(|(worker, started)| {
             worker.is_finished() && started.elapsed() >= PULL_DEBOUNCE
         }) {
@@ -150,8 +149,7 @@ fn listen(
         let authenticated = active
             .as_ref()
             .is_some_and(|(_, _, flag)| flag.load(Ordering::Acquire));
-        let request = reverse_request(&mut legacy, searching, authenticated, Instant::now());
-        if let Some(ip) = request
+        if let Some(ip) = pulls.ready(authenticated, Instant::now())
             && puller.is_none()
         {
             let profile = profile.to_owned();
@@ -162,12 +160,15 @@ fn listen(
                 .name("typlo-lan-pull".into())
                 .spawn(move || {
                     if !stop.load(Ordering::Acquire) {
-                        let address = SocketAddrV4::new(ip, PORT);
+                        let address = SocketAddrV4::new(ip, bind.port());
                         let _ = pull_from(&profile, &peer, &client, address, &stop);
                     }
                 })
                 .ok()
                 .map(|worker| (worker, Instant::now()));
+            if puller.is_some() {
+                pulls.started();
+            }
         }
         if active
             .as_ref()
@@ -205,43 +206,66 @@ fn listen(
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ReverseRequest {
-    Offer(Ipv4Addr),
-    Legacy(Ipv4Addr),
+// One paired peer and one locked outbox per profile. A pull asks for the
+// current entry, so only one follow-up is needed while a worker is busy
+// or cooling down. Each broadcast can arrive through multiple adapters.
+#[derive(Default)]
+struct PullQueue {
+    pending: Option<PendingPull>,
+    last_started: Option<[u8; 16]>,
 }
 
-// An unmarked v0.1.44 query may precede a direct send. Give that connection
-// priority, then allow one pull as the old listener did. Never poll a peer.
-fn reverse_request(
-    pending: &mut Option<(Ipv4Addr, Instant)>,
-    request: Option<ReverseRequest>,
-    authenticated: bool,
-    now: Instant,
-) -> Option<Ipv4Addr> {
-    if let Some(ReverseRequest::Offer(ip)) = request {
-        *pending = None;
-        return Some(ip);
+struct PendingPull {
+    ip: Ipv4Addr,
+    // Legacy queries cannot distinguish an offer from a connection check.
+    offer: Option<[u8; 16]>,
+    received: Instant,
+}
+
+impl PullQueue {
+    fn enqueue(&mut self, ip: Ipv4Addr, offer: Option<[u8; 16]>, now: Instant) {
+        if offer.is_some() && offer == self.last_started {
+            return;
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| offer.is_none() || pending.offer == offer)
+        {
+            return;
+        }
+        self.pending = Some(PendingPull {
+            ip,
+            offer,
+            received: now,
+        });
     }
-    if authenticated {
-        *pending = None;
-        return None;
+
+    // Peeking must not consume an acknowledged request. Only a successful
+    // thread start removes it. A direct transfer supersedes legacy probes only.
+    fn ready(&mut self, authenticated: bool, now: Instant) -> Option<Ipv4Addr> {
+        let pending = self.pending.as_ref()?;
+        let age = now.saturating_duration_since(pending.received);
+        if age >= jobs::PULL_WAIT || (pending.offer.is_none() && authenticated) {
+            self.pending = None;
+            return None;
+        }
+        (pending.offer.is_some() || age >= PULL_DEBOUNCE).then_some(pending.ip)
     }
-    if let Some(ReverseRequest::Legacy(ip)) = request {
-        pending.get_or_insert((ip, now + PULL_DEBOUNCE));
+
+    fn started(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            self.last_started = pending.offer;
+        }
     }
-    if pending.is_some_and(|(_, due)| now >= due) {
-        return pending.take().map(|(ip, _)| ip);
-    }
-    None
 }
 
 fn respond_to_discovery(
     socket: &UdpSocket,
     identity: &[u8; 32],
     peer: &[u8; 32],
-) -> Option<ReverseRequest> {
-    let mut searching = None;
+    pulls: &mut PullQueue,
+) {
     let mut message = [0; DISCOVERY_PACKET + 1];
     for _ in 0..16 {
         let Ok((length, SocketAddr::V4(address))) = socket.recv_from(&mut message) else {
@@ -254,15 +278,15 @@ fn respond_to_discovery(
             && &message[56..88] == peer
         {
             if &message[..8] == OFFER {
-                searching = Some(ReverseRequest::Offer(*address.ip()));
-            } else if &message[8..12] != PASSIVE && searching.is_none() {
-                searching = Some(ReverseRequest::Legacy(*address.ip()));
+                let nonce = message[8..24].try_into().expect("16-byte discovery nonce");
+                pulls.enqueue(*address.ip(), Some(nonce), Instant::now());
+            } else if &message[8..12] != PASSIVE {
+                pulls.enqueue(*address.ip(), None, Instant::now());
             }
             message[..8].copy_from_slice(ANSWER);
             let _ = socket.send_to(&message[..DISCOVERY_PACKET], address);
         }
     }
-    searching
 }
 
 struct Discovery {
@@ -1048,6 +1072,72 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_reverse_file_offers_do_not_need_a_second_announcement() {
+        let pair = Paired::new();
+        let sender = pair.sender.path();
+        let receiver = pair.receiver.path();
+        let identity = Identity::load(sender).unwrap();
+        let peer = Peer::load(sender).unwrap().unwrap();
+        let peer_id = fingerprint(&peer.certificate);
+        // Two real listeners on the same ephemeral port, as on two PCs.
+        let from = Ipv4Addr::LOCALHOST;
+        let to = Ipv4Addr::new(127, 0, 0, 2);
+        let port = TcpListener::bind((from, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut sending = None;
+        let mut receiving = None;
+        Listener::start_at(&mut sending, sender, SocketAddrV4::new(from, port)).unwrap();
+        Listener::start_at(&mut receiving, receiver, SocketAddrV4::new(to, port)).unwrap();
+        let notify = |kind: &[u8; 8]| -> io::Result<bool> {
+            let reply = discover_on(
+                discovery_packet(&identity, &peer, kind)?,
+                [(from, to)],
+                port,
+            )?;
+            Ok(!reply.addresses.is_empty())
+        };
+        // The discovery socket is bound by the listener thread.
+        let deadline = Instant::now() + HANDSHAKE;
+        while !notify(QUERY).unwrap() {
+            assert!(Instant::now() < deadline, "receiver did not start");
+        }
+        let mut history = History::open(sender).unwrap();
+        let mut entries = Vec::new();
+        for name in ["first.txt", "second.txt"] {
+            let path = sender.join(name);
+            fs::write(&path, name).unwrap();
+            let clip =
+                Clip::from_legacy(3, path.to_str().unwrap().as_bytes().to_vec(), None).unwrap();
+            history
+                .store(
+                    &clip,
+                    Limits::from_config(&crate::config::Config::default()),
+                )
+                .unwrap();
+            entries.push((name, history.list(0).unwrap()[0].id));
+        }
+        for (name, id) in entries {
+            jobs::offer_for_test(sender, id, peer_id, &AtomicBool::new(false), |kind| {
+                assert_eq!(kind, OFFER, "unexpected re-announcement for {name}");
+                assert!(notify(kind)?, "missing UDP acknowledgement for {name}");
+                Ok(true)
+            })
+            .unwrap_or_else(|error| panic!("{name} was acknowledged but not delivered: {error}"));
+        }
+        let history = History::open(receiver).unwrap();
+        let rows = history.list(0).unwrap();
+        assert_eq!(rows.len(), 2);
+        for (row, name) in rows.iter().zip(["second.txt", "first.txt"]) {
+            let clip = history.load(row.id).unwrap().unwrap();
+            assert_eq!(clip.kind, Kind::Files);
+            assert_eq!(fs::read_to_string(clip.text()).unwrap(), name);
+        }
+    }
+
+    #[test]
     fn cancellation_discards_the_offer_without_legacy_retry() {
         let profile = tempfile::tempdir().unwrap();
         let cancelled = AtomicBool::new(false);
@@ -1354,7 +1444,9 @@ mod tests {
         packet[56..88].fill(2);
         requester.send_to(&packet, address).unwrap();
         // A normal Connect check only replies. It cannot trigger a TCP pull.
-        assert_eq!(respond_to_discovery(&responder, &[1; 32], &[2; 32]), None);
+        let mut pulls = PullQueue::default();
+        respond_to_discovery(&responder, &[1; 32], &[2; 32], &mut pulls);
+        assert!(pulls.pending.is_none());
         let mut reply = [0; DISCOVERY_PACKET];
         assert_eq!(
             requester.recv_from(&mut reply).unwrap(),
@@ -1364,32 +1456,53 @@ mod tests {
         assert_eq!(reply, packet);
         packet[..8].copy_from_slice(OFFER);
         requester.send_to(&packet, address).unwrap();
+        respond_to_discovery(&responder, &[1; 32], &[2; 32], &mut pulls);
         assert_eq!(
-            respond_to_discovery(&responder, &[1; 32], &[2; 32]),
-            Some(ReverseRequest::Offer(Ipv4Addr::LOCALHOST))
+            pulls.ready(false, Instant::now()),
+            Some(Ipv4Addr::LOCALHOST)
         );
+        pulls.started();
         packet[..8].copy_from_slice(b"TYPCF001");
         packet[8..24].fill(42);
         requester.send_to(&packet, address).unwrap();
-        let legacy = respond_to_discovery(&responder, &[1; 32], &[2; 32]);
-        assert_eq!(legacy, Some(ReverseRequest::Legacy(Ipv4Addr::LOCALHOST)));
-        let mut pending = None;
+        respond_to_discovery(&responder, &[1; 32], &[2; 32], &mut pulls);
         let now = Instant::now();
-        assert_eq!(reverse_request(&mut pending, legacy, false, now), None);
-        assert_eq!(reverse_request(&mut pending, None, true, now), None);
+        assert_eq!(pulls.ready(false, now), None);
+        assert_eq!(pulls.ready(true, now), None);
+        assert_eq!(pulls.ready(false, now + PULL_DEBOUNCE), None);
+        pulls.enqueue(Ipv4Addr::LOCALHOST, None, now);
         assert_eq!(
-            reverse_request(&mut pending, None, false, now + PULL_DEBOUNCE),
-            None
-        );
-        assert_eq!(reverse_request(&mut pending, legacy, false, now), None);
-        assert_eq!(
-            reverse_request(&mut pending, None, false, now + PULL_DEBOUNCE),
+            pulls.ready(false, now + PULL_DEBOUNCE),
             Some(Ipv4Addr::LOCALHOST)
         );
+        // A busy worker must not consume the delayed legacy request either.
         assert_eq!(
-            reverse_request(&mut pending, None, false, now + PULL_DEBOUNCE * 2),
-            None
+            pulls.ready(false, now + PULL_DEBOUNCE * 2),
+            Some(Ipv4Addr::LOCALHOST)
         );
+        pulls.started();
+        assert_eq!(pulls.ready(false, now + PULL_DEBOUNCE * 2), None);
+    }
+
+    #[test]
+    fn duplicate_packets_do_not_displace_a_queued_offer_or_extend_its_deadline() {
+        let mut pulls = PullQueue::default();
+        let now = Instant::now();
+        let first = Ipv4Addr::LOCALHOST;
+        let second = Ipv4Addr::new(127, 0, 0, 2);
+        pulls.enqueue(first, Some([1; 16]), now);
+        pulls.started();
+        pulls.enqueue(first, Some([1; 16]), now);
+        assert_eq!(pulls.ready(false, now), None);
+        pulls.enqueue(second, Some([2; 16]), now);
+        let later = now + PULL_DEBOUNCE;
+        pulls.enqueue(first, Some([1; 16]), later);
+        pulls.enqueue(first, None, later);
+        pulls.enqueue(first, Some([2; 16]), later);
+        assert_eq!(pulls.ready(true, later), Some(second));
+        assert_eq!(pulls.ready(false, later), Some(second));
+        assert_eq!(pulls.ready(false, now + jobs::PULL_WAIT), None);
+        assert!(pulls.pending.is_none());
     }
 
     #[test]
