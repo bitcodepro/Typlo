@@ -161,7 +161,7 @@ function Measure-Trial([string]$Implementation,[int]$Run) {
             throw 'C# could not register all benchmark hotkeys'
         }
         Start-Sleep -Milliseconds 900
-        if ($Implementation -eq 'RustPaired' -and !(Test-LanPort)) { throw 'The paired Rust listener did not start' }
+        if ($Implementation -eq 'RustPaired' -and (Test-LanPort)) { throw 'The paired Rust profile opened a LAN listener without Connect' }
         $process.Refresh()
         $cpu = $process.TotalProcessorTime.TotalMilliseconds
         $idle = [Diagnostics.Stopwatch]::StartNew()

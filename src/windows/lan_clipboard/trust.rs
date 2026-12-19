@@ -52,7 +52,7 @@ impl Identity {
         })
     }
 
-    fn get_or_create(profile: &Path) -> io::Result<Self> {
+    pub(super) fn get_or_create(profile: &Path) -> io::Result<Self> {
         match Self::load(profile) {
             Ok(identity) => return Ok(identity),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -171,7 +171,7 @@ pub fn set_address(profile: &Path, address: &str) -> io::Result<()> {
     save_peer(profile, &peer)
 }
 
-fn parse_address(address: &str) -> io::Result<Option<Ipv4Addr>> {
+pub(super) fn parse_address(address: &str) -> io::Result<Option<Ipv4Addr>> {
     let address = address.trim();
     if address.is_empty() {
         return Ok(None);
@@ -184,13 +184,25 @@ fn parse_address(address: &str) -> io::Result<Option<Ipv4Addr>> {
         .ok_or_else(|| invalid("Enter a private IPv4 address"))
 }
 
-fn save_peer(profile: &Path, peer: &Peer) -> io::Result<()> {
+pub(super) fn save_peer(profile: &Path, peer: &Peer) -> io::Result<()> {
+    write_peer(profile, peer, true)
+}
+
+pub(super) fn save_new_peer(profile: &Path, peer: &Peer) -> io::Result<()> {
+    write_peer(profile, peer, false)
+}
+
+fn write_peer(profile: &Path, peer: &Peer, replace: bool) -> io::Result<()> {
     peer.roots()?;
     let mut file = tempfile::NamedTempFile::new_in(profile)?;
     serde_json::to_writer(&mut file, peer).map_err(io::Error::other)?;
     file.as_file().sync_all()?;
-    file.persist(profile.join(PEER))
-        .map_err(|error| error.error)?;
+    if replace {
+        file.persist(profile.join(PEER))
+    } else {
+        file.persist_noclobber(profile.join(PEER))
+    }
+    .map_err(|error| error.error)?;
     Ok(())
 }
 

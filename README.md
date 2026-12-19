@@ -23,3 +23,11 @@ Download Typlo from [GitHub Releases](https://github.com/bitcodepro/Typlo/releas
 | Ctrl + Shift + " (Windows) · Ctrl + Shift + ] (macOS) | Open clipboard images in the image editor |
 
 Open **Settings** from the Typlo tray or menu-bar icon to customize shortcuts and layout rules.
+
+## Share on a local network (Windows)
+
+1. Open **Settings → Computers** on both PCs. Show a pairing code on one and enter it on the other within two minutes. If discovery is blocked, enter the other PC’s private IPv4 address.
+2. Click **Connect** on both PCs. Use **Check connection** to verify the other PC is ready.
+3. Send a message from **Computers** or press **Ctrl + Shift + V** and select **↗** beside a text, image or file. The recipient finds it in Typlo history. Files are saved in **Received files**.
+
+**Disconnect** stops sharing and keeps the pairing. Typlo starts offline every time. Only selected items are sent. For private network firewalls, pairing uses UDP 49238 and sharing uses TCP and UDP 49237.

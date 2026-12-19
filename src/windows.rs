@@ -99,7 +99,11 @@ const TRAY_RESUME: usize = 110;
 const UPDATE_MENU: usize = 21;
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const RELOAD_SETTINGS: u32 = WM_APP + 2;
-const RELOAD_LAN_CLIPBOARD: u32 = WM_APP + 19;
+// A saved peer is not permission to listen. Only an explicit Settings command
+// opens a session, and the session ID dies with the resident process.
+const LAN_SESSION: u32 = WM_APP + 44;
+const LAN_START: usize = 1;
+const LAN_STOP: usize = 2;
 const FOREGROUND_CHANGED: u32 = WM_APP + 3;
 const DIAGNOSTICS: u32 = WM_APP + 15;
 const TYPING_TIMER: usize = 1;
@@ -898,13 +902,33 @@ pub fn reload_settings() {
     }
 }
 
-pub fn reload_lan_clipboard() {
+fn lan_command(command: usize) -> io::Result<usize> {
     let window = unsafe { FindWindowW(wide(HOST_CLASS).as_ptr(), std::ptr::null()) };
-    if !window.is_null() {
-        unsafe {
-            PostMessageW(window, RELOAD_LAN_CLIPBOARD, 0, 0);
-        }
+    if window.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "Start Typlo first",
+        ));
     }
+    send_timeout(window, LAN_SESSION, command, 0, 800)
+}
+
+pub fn lan_session() -> Option<usize> {
+    lan_command(0).ok().filter(|id| *id != 0)
+}
+
+pub fn start_lan() -> io::Result<usize> {
+    let id = lan_command(LAN_START)?;
+    if id == 0 {
+        return Err(io::Error::other(
+            "Cannot start LAN sharing. Check the Typlo log.",
+        ));
+    }
+    Ok(id)
+}
+
+pub fn stop_lan() -> io::Result<()> {
+    lan_command(LAN_STOP).map(drop)
 }
 
 pub fn run(profile: &Path, report: Option<&Path>) -> io::Result<()> {
@@ -1072,10 +1096,6 @@ fn run_resident(
             report_conflicts(&rejected);
             install_direct(window, &mut direct, &number_direct(&layouts));
         }
-        let mut lan_listener = None;
-        if !probe && let Err(error) = lan_clipboard::Listener::refresh(&mut lan_listener, profile) {
-            crate::runtime_error!("Typlo LAN clipboard: {error}");
-        }
         let drawing = (!settings_window_focused()).then_some(settings.drawing_shortcut);
         let switch_settings = (!settings_window_focused()).then(|| Arc::new(settings.clone()));
         RESIDENT.replace(Some(Resident {
@@ -1123,7 +1143,7 @@ fn run_resident(
                     .ok()
             },
             history_pause: None,
-            lan_listener,
+            lan_listener: None,
             accessible: None,
             tools: None,
             last_automatic: Default::default(),
@@ -1830,19 +1850,27 @@ fn dispatch_window(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -
             }
             0
         }
-        RELOAD_LAN_CLIPBOARD => {
-            RESIDENT.with_borrow_mut(|resident| {
-                if let Some(resident) = resident
-                    && let Err(error) = lan_clipboard::Listener::refresh(
+        LAN_SESSION => RESIDENT.with_borrow_mut(|resident| {
+            let Some(resident) = resident else { return 0 };
+            match wparam {
+                LAN_START => {
+                    if let Err(error) = lan_clipboard::Listener::refresh(
                         &mut resident.lan_listener,
                         &resident.profile,
-                    )
-                {
-                    crate::runtime_error!("Typlo LAN clipboard: {error}");
+                    ) {
+                        crate::runtime_error!("Typlo LAN clipboard: {error}");
+                        return 0;
+                    }
                 }
-            });
-            0
-        }
+                LAN_STOP => resident.lan_listener = None,
+                _ => {}
+            }
+            resident
+                .lan_listener
+                .as_ref()
+                .and_then(lan_clipboard::Listener::session)
+                .unwrap_or(0) as isize
+        }),
         RELOAD_SETTINGS => {
             choice::cancel(window);
             RESIDENT.with_borrow_mut(|resident| {
@@ -3477,21 +3505,23 @@ fn check_native_fixture(mode: &str, window: HWND, editor: &mut WinEdit) -> io::R
                 "Last typed word was not replaced with its space",
             ));
         }
-        for separator in [' ', '\u{a0}'] {
-            let original = format!("keep ghbdtn{separator}");
-            let corrected = format!("keep привет{separator}");
-            let text = wide(&original);
-            let caret = original.encode_utf16().count();
-            send_fixture(window, WM_SETTEXT, 0, text.as_ptr() as LPARAM)?;
-            send_fixture(window, EM_SETSEL, caret, caret as LPARAM)?;
-            if session.correct_word(editor, "ghbdtn ", &mut suggest)? != Some(Language::Ru)
-                || !expected(editor, &corrected, caret)?
-                || !session.undo(editor)?
-                || !expected(editor, &original, caret)?
-            {
-                return Err(io::Error::other(
-                    "ghbdtn autocorrection or Undo did not preserve the typed space",
-                ));
+        for tail in ["", "world"] {
+            for separator in [' ', '\u{a0}'] {
+                let original = format!("keep ghbdtn{separator}{tail}");
+                let corrected = format!("keep привет{separator}{tail}");
+                let text = wide(&original);
+                let caret = "keep ghbdtn ".encode_utf16().count();
+                send_fixture(window, WM_SETTEXT, 0, text.as_ptr() as LPARAM)?;
+                send_fixture(window, EM_SETSEL, caret, caret as LPARAM)?;
+                if session.correct_word(editor, "ghbdtn ", &mut suggest)? != Some(Language::Ru)
+                    || !expected(editor, &corrected, caret)?
+                    || !session.undo(editor)?
+                    || !expected(editor, &original, caret)?
+                {
+                    return Err(io::Error::other(
+                        "ghbdtn autocorrection or Undo did not preserve the typed space",
+                    ));
+                }
             }
         }
         let original = "keep rfr\u{a0} TAIL";

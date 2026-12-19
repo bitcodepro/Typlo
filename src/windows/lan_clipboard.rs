@@ -1,5 +1,6 @@
 mod adapters;
 pub mod jobs;
+pub mod pairing;
 pub mod received;
 mod transfer;
 mod trust;
@@ -22,6 +23,7 @@ pub use trust::{invite, pair, paired_address, set_address, unpair};
 
 pub const PORT: u16 = 49237;
 const QUERY: &[u8; 8] = b"TYPCF001";
+const OFFER: &[u8; 8] = b"TYPCF003";
 const ANSWER: &[u8; 8] = b"TYPCF002";
 const DISCOVERY_PACKET: usize = 88;
 const HANDSHAKE: Duration = Duration::from_secs(3);
@@ -31,18 +33,30 @@ const LISTEN_POLL: Duration = Duration::from_millis(150);
 /// How long an address that failed the TLS handshake waits before it may take
 /// the single receive slot again, so idle connections cannot block the peer.
 const UNTRUSTED_COOLDOWN: Duration = Duration::from_secs(30);
-/// Pause before a pull started by a discovery query of the paired computer,
-/// and the minimum time between such pulls.
+/// Minimum interval between explicit reverse-transfer offers.
 const PULL_DEBOUNCE: Duration = Duration::from_secs(2);
 
 pub(super) struct Listener {
+    id: usize,
     peer: Peer,
     stop: Arc<AtomicBool>,
     handle: JoinHandle<()>,
 }
 
 impl Listener {
+    pub fn session(&self) -> Option<usize> {
+        (!self.handle.is_finished() && !self.stop.load(Ordering::Acquire)).then_some(self.id)
+    }
+
     pub fn refresh(slot: &mut Option<Self>, profile: &Path) -> io::Result<()> {
+        Self::start_at(
+            slot,
+            profile,
+            SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, PORT),
+        )
+    }
+
+    fn start_at(slot: &mut Option<Self>, profile: &Path, address: SocketAddrV4) -> io::Result<()> {
         let desired = Peer::load(profile);
         if let (Ok(Some(peer)), Some(existing)) = (&desired, slot.as_ref())
             && existing.peer.certificate == peer.certificate
@@ -57,6 +71,15 @@ impl Listener {
         let client = identity.client(&peer)?;
         let stop = Arc::new(AtomicBool::new(false));
         let identity = fingerprint(&identity.certificate);
+        let mut random = [0; size_of::<usize>()];
+        rustls::crypto::ring::default_provider()
+            .secure_random
+            .fill(&mut random)
+            .map_err(|_| io::Error::other("Could not create a LAN session"))?;
+        let id = usize::from_ne_bytes(random).max(1);
+        // Do not report an active session until TCP is actually listening.
+        let listener = TcpListener::bind(address)?;
+        listener.set_nonblocking(true)?;
         let handle = {
             let profile = profile.to_owned();
             let peer = peer.clone();
@@ -64,12 +87,19 @@ impl Listener {
             thread::Builder::new()
                 .name("typlo-lan-clipboard".into())
                 .spawn(move || {
-                    if let Err(error) = listen(&profile, &peer, server, client, identity, stop) {
+                    if let Err(error) =
+                        listen(&profile, &peer, server, client, identity, stop, listener)
+                    {
                         crate::runtime_error!("Typlo LAN clipboard: {error}");
                     }
                 })?
         };
-        *slot = Some(Self { peer, stop, handle });
+        *slot = Some(Self {
+            id,
+            peer,
+            stop,
+            handle,
+        });
         Ok(())
     }
 }
@@ -88,24 +118,9 @@ fn listen(
     client: Arc<rustls::ClientConfig>,
     identity: [u8; 32],
     stop: Arc<AtomicBool>,
+    listener: TcpListener,
 ) -> io::Result<()> {
-    let bind = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, PORT);
-    // The previous listener may still be closing after a change in Settings.
-    let mut retries = 0;
-    let listener = loop {
-        match TcpListener::bind(bind) {
-            Ok(listener) => break listener,
-            Err(error) if error.kind() == io::ErrorKind::AddrInUse && retries < 10 => {
-                if stop.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                retries += 1;
-                thread::park_timeout(LISTEN_POLL);
-            }
-            Err(error) => return Err(error),
-        }
-    };
-    listener.set_nonblocking(true)?;
+    let bind = listener.local_addr()?;
     // A manually configured address still works if UDP discovery is unavailable.
     let discovery = UdpSocket::bind(bind).and_then(|socket| {
         socket.set_nonblocking(true)?;
@@ -138,16 +153,10 @@ fn listen(
             puller = thread::Builder::new()
                 .name("typlo-lan-pull".into())
                 .spawn(move || {
-                    // The sender offers the entry only after its own connection
-                    // attempts fail; its next search starts another pull.
-                    thread::park_timeout(PULL_DEBOUNCE);
-                    let address = SocketAddrV4::new(ip, PORT);
-                    while !stop.load(Ordering::Acquire)
-                        && matches!(
-                            pull_from(&profile, &peer, &client, address, &stop),
-                            Ok(true)
-                        )
-                    {}
+                    if !stop.load(Ordering::Acquire) {
+                        let address = SocketAddrV4::new(ip, PORT);
+                        let _ = pull_from(&profile, &peer, &client, address, &stop);
+                    }
                 })
                 .ok()
                 .map(|worker| (worker, Instant::now()));
@@ -164,10 +173,10 @@ fn listen(
         }
         let now = Instant::now();
         cooldown.retain(|_, until| *until > now);
-        if let Ok((socket, SocketAddr::V4(address))) = listener.accept()
+        if active.is_none()
+            && let Ok((socket, SocketAddr::V4(address))) = listener.accept()
             && local_address(*address.ip())
             && !cooldown.contains_key(address.ip())
-            && active.is_none()
         {
             let profile = profile.to_owned();
             let peer = peer.clone();
@@ -188,8 +197,8 @@ fn listen(
     Ok(())
 }
 
-/// Answers discovery queries of the paired computer and returns its address
-/// when it searched for this one.
+/// Ordinary discovery must never trigger an outbound connection. Only an
+/// explicit pending transfer can ask for a single reverse connection.
 fn respond_to_discovery(
     socket: &UdpSocket,
     identity: &[u8; 32],
@@ -203,13 +212,15 @@ fn respond_to_discovery(
         };
         if length == DISCOVERY_PACKET
             && local_address(*address.ip())
-            && &message[..8] == QUERY
+            && (&message[..8] == QUERY || &message[..8] == OFFER)
             && &message[24..56] == identity
             && &message[56..88] == peer
         {
+            if &message[..8] == OFFER {
+                searching = Some(*address.ip());
+            }
             message[..8].copy_from_slice(ANSWER);
             let _ = socket.send_to(&message[..DISCOVERY_PACKET], address);
-            searching = Some(*address.ip());
         }
     }
     searching
@@ -220,9 +231,9 @@ struct Discovery {
     probes: usize,
 }
 
-fn discover(identity: &Identity, peer: &Peer) -> io::Result<Discovery> {
+fn discover(identity: &Identity, peer: &Peer, kind: &[u8; 8]) -> io::Result<Discovery> {
     let mut message = [0; DISCOVERY_PACKET];
-    message[..8].copy_from_slice(QUERY);
+    message[..8].copy_from_slice(kind);
     let rng = rustls::crypto::ring::default_provider();
     rng.secure_random
         .fill(&mut message[8..24])
@@ -292,7 +303,7 @@ fn discover(identity: &Identity, peer: &Peer) -> io::Result<Discovery> {
 
 fn send(
     profile: &Path,
-    id: i64,
+    payload: impl FnOnce() -> io::Result<transfer::Payload>,
     expected_peer: &[u8; 32],
     transfer_id: &[u8; 16],
     stop: Arc<AtomicBool>,
@@ -306,28 +317,24 @@ fn send(
     let identity = Identity::load(profile)?;
     let client = identity.client(&peer)?;
     check_cancelled(&stop)?;
-    let payload = transfer::Payload::prepare(profile, id);
-    let send = |mut stream: StreamOwned<ClientConnection, Socket>, address: SocketAddrV4| {
+    let send = |mut stream: StreamOwned<ClientConnection, Socket>| {
         if !is_current_peer(profile, &peer)? {
             return Err(invalid("The paired computer changed during transfer"));
         }
         stream.sock.stop = Some(stop.clone());
-        send_payload(&mut stream, transfer_id, || payload, &mut progress)?;
-        // The connection works in this direction, so take whatever the other
-        // computer could not deliver here.
-        while matches!(pull_from(profile, &peer, &client, address, &stop), Ok(true)) {}
-        Ok(())
+        send_payload(&mut stream, transfer_id, payload, &mut progress)
     };
     let manual = peer.address.map(|ip| SocketAddrV4::new(ip, PORT));
     let mut last_error = None;
     if let Some(address) = manual {
         check_cancelled(&stop)?;
         match connect(address.into(), &peer, client.clone()) {
-            Ok(stream) => return send(stream, address),
+            Ok(stream) => return send(stream),
             Err(error) => last_error = Some(error),
         }
     }
-    let discovery = discover(&identity, &peer).map_err(unreachable)?;
+    check_cancelled(&stop)?;
+    let discovery = discover(&identity, &peer, QUERY).map_err(unreachable)?;
     for address in discovery
         .addresses
         .into_iter()
@@ -335,7 +342,7 @@ fn send(
     {
         check_cancelled(&stop)?;
         match connect(address.into(), &peer, client.clone()) {
-            Ok(stream) => return send(stream, address),
+            Ok(stream) => return send(stream),
             Err(error) => last_error = Some(error),
         }
     }
@@ -350,7 +357,7 @@ fn send(
 pub(super) fn announce(profile: &Path) -> io::Result<()> {
     let peer =
         Peer::load(profile)?.ok_or_else(|| invalid("Pair the other computer in Settings"))?;
-    discover(&Identity::load(profile)?, &peer).map(drop)
+    discover(&Identity::load(profile)?, &peer, OFFER).map(drop)
 }
 
 /// Marks an error that happened before any connection to the paired computer,
@@ -369,12 +376,45 @@ fn check_cancelled(stop: &AtomicBool) -> io::Result<()> {
     Ok(())
 }
 
-pub fn check_connection(profile: &Path) -> io::Result<String> {
+fn require_session(id: usize) -> io::Result<()> {
+    if super::lan_session() != Some(id) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "Click Connect in Settings first",
+        ));
+    }
+    Ok(())
+}
+
+pub fn send_message(profile: &Path, id: usize, message: &str) -> io::Result<()> {
+    require_session(id)?;
+    if message.trim().is_empty() || message.contains('\0') || message.len() > 64 * 1024 {
+        return Err(invalid("Enter a message of up to 64 KiB"));
+    }
+    let peer = Peer::load(profile)?.ok_or_else(|| invalid("Pair the other computer first"))?;
+    let transfer = jobs::random_id()?;
+    send(
+        profile,
+        || {
+            require_session(id)?;
+            Ok(transfer::Payload::Clip(super::clipio::Clip::from_text(
+                message,
+            )))
+        },
+        &fingerprint(&peer.certificate),
+        &transfer,
+        Arc::default(),
+        |_, _| require_session(id),
+    )
+}
+
+pub fn check_connection(profile: &Path, id: usize) -> io::Result<String> {
+    require_session(id)?;
     let peer =
         Peer::load(profile)?.ok_or_else(|| invalid("Pair the other computer in Settings"))?;
     let identity = Identity::load(profile)?;
     let client = identity.client(&peer)?;
-    let (mut report, mut addresses) = match discover(&identity, &peer) {
+    let (mut report, mut addresses) = match discover(&identity, &peer, QUERY) {
         Ok(result) if result.addresses.is_empty() => (
             format!(
                 "Discovery: no response after {} broadcast probes",
@@ -405,6 +445,7 @@ pub fn check_connection(profile: &Path) -> io::Result<String> {
         report.push_str("\nTCP and certificate: no address to check");
     }
     for address in addresses {
+        require_session(id)?;
         match connect(address.into(), &peer, client.clone()) {
             Ok(mut stream) => {
                 use std::fmt::Write as _;
@@ -429,6 +470,7 @@ pub fn check_connection(profile: &Path) -> io::Result<String> {
             }
         }
     }
+    require_session(id)?;
     Ok(report)
 }
 
@@ -1176,7 +1218,8 @@ mod tests {
         requester.send_to(&packet, address).unwrap();
         packet[56..88].fill(2);
         requester.send_to(&packet, address).unwrap();
-        respond_to_discovery(&responder, &[1; 32], &[2; 32]);
+        // A normal Connect check only replies. It cannot trigger a TCP pull.
+        assert_eq!(respond_to_discovery(&responder, &[1; 32], &[2; 32]), None);
         let mut reply = [0; DISCOVERY_PACKET];
         assert_eq!(
             requester.recv_from(&mut reply).unwrap(),
@@ -1184,5 +1227,69 @@ mod tests {
         );
         packet[..8].copy_from_slice(ANSWER);
         assert_eq!(reply, packet);
+        packet[..8].copy_from_slice(OFFER);
+        requester.send_to(&packet, address).unwrap();
+        assert_eq!(
+            respond_to_discovery(&responder, &[1; 32], &[2; 32]),
+            Some(Ipv4Addr::LOCALHOST)
+        );
+    }
+
+    #[test]
+    fn saved_pair_stays_off_until_started_and_disconnect_invalidates_the_session() {
+        let pair = Paired::new();
+        let profile = pair.sender.path();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let SocketAddr::V4(address) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let mut slot = None;
+        // A bind error must never be displayed as a successful connection.
+        assert!(Listener::start_at(&mut slot, profile, address).is_err());
+        assert!(slot.is_none());
+        drop(listener);
+        Listener::start_at(&mut slot, profile, address).unwrap();
+        let first = slot.as_ref().unwrap().session().unwrap();
+        Listener::start_at(&mut slot, profile, address).unwrap();
+        assert_eq!(slot.as_ref().unwrap().session(), Some(first));
+        let stopped = slot.as_ref().unwrap().stop.clone();
+        drop(slot.take());
+        assert!(stopped.load(Ordering::Acquire));
+        assert!(paired_address(profile).unwrap().is_some());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while let Err(error) = Listener::start_at(&mut slot, profile, address) {
+            assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_ne!(slot.as_ref().unwrap().session().unwrap(), first);
+    }
+
+    #[test]
+    fn one_invitation_supports_messages_and_files_in_both_directions() {
+        let mut pair = Paired {
+            sender: tempfile::tempdir().unwrap(),
+            receiver: tempfile::tempdir().unwrap(),
+        };
+        pairing::pair_local(pair.sender.path(), pair.receiver.path());
+        for round in 0..2 {
+            let sender = Identity::load(pair.sender.path()).unwrap();
+            let message = format!("hello {round}\nПривіт");
+            let (sent, received) = pair.send(&Clip::from_text(&message), &sender);
+            sent.unwrap();
+            received.unwrap();
+            assert_eq!(pair.receive_clip(Kind::Text).text(), message);
+
+            let file = pair.sender.path().join("test.txt");
+            fs::write(&file, &message).unwrap();
+            let clip =
+                Clip::from_legacy(3, file.to_str().unwrap().as_bytes().to_vec(), None).unwrap();
+            let (sent, received) = pair.send(&clip, &sender);
+            sent.unwrap();
+            received.unwrap();
+            let received = pair.receive_clip(Kind::Files);
+            assert_eq!(fs::read_to_string(received.text()).unwrap(), message);
+            std::mem::swap(&mut pair.sender, &mut pair.receiver);
+        }
     }
 }

@@ -316,13 +316,6 @@ impl Edits {
                 let Some(token) = word.strip_suffix(' ') else {
                     return Ok(None);
                 };
-                let Some((range, original)) = view.recent_word(&mut clipboard, &before, word)?
-                else {
-                    return Ok(None);
-                };
-                if !view.word_boundaries(&mut clipboard, &range, &before)? {
-                    return Ok(None);
-                }
                 let (suggestion, reason) =
                     vocabulary.decision(dictionary, token, source, job.cycle, *protect)?;
                 timing.phase("dictionary");
@@ -330,6 +323,13 @@ impl Edits {
                 let Some((mut corrected, language)) = suggestion else {
                     return Ok(None);
                 };
+                let Some((range, original)) = view.recent_word(&mut clipboard, &before, word)?
+                else {
+                    return Ok(None);
+                };
+                if !view.has_left_boundary(&mut clipboard, &range, &before)? {
+                    return Ok(None);
+                }
                 corrected.push_str(&original[token.len()..]);
                 (range, original, corrected, Some(language))
             }
@@ -564,18 +564,16 @@ impl View {
         Ok(matches_recent_word(&text, expected).then_some((range, text)))
     }
 
-    fn word_boundaries(
+    fn has_left_boundary(
         &self,
         clipboard: &mut Clipboard,
         range: &Range<usize>,
         state: &State,
     ) -> io::Result<bool> {
         let start = self.message(POSITION_BEFORE, range.start, 0)?;
-        let end = self.message(POSITION_AFTER, range.end, 0)?;
+        // recent_word already verified the trailing separator.
         let left = self.read(clipboard, start..range.start, state)?;
-        let right = self.read(clipboard, range.end..end, state)?;
-        Ok(left.chars().all(crate::typing::word_boundary)
-            && right.chars().all(crate::typing::word_boundary))
+        Ok(left.chars().all(crate::typing::word_boundary))
     }
 
     fn replace(

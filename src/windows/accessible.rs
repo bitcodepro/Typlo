@@ -669,6 +669,32 @@ fn run_edit(
         },
     };
     let source = active_language(editor.native.target()?);
+    // Do not query a potentially slow text provider (or touch the clipboard)
+    // for words that cannot be corrected. Snippets still take precedence.
+    let mut vocabulary = vocabulary;
+    let mut candidate = None;
+    if let Command::Typing {
+        snippet: None,
+        word: Some(word),
+        protect,
+    } = &job.command
+    {
+        let (Some(source), Some(vocabulary), Some(token)) =
+            (source, vocabulary.as_deref_mut(), word.strip_suffix(' '))
+        else {
+            return Ok(());
+        };
+        let (suggestion, reason) =
+            vocabulary.decision(dictionary, token, source, &job.cycle, *protect)?;
+        timing.phase("dictionary");
+        timing.dictionary(reason);
+        if suggestion.is_none() {
+            timing.applied(false);
+            diagnostics::automatic(report, job.queued, reason, Some(source), None);
+            return Ok(());
+        }
+        candidate = suggestion;
+    }
     let fallback_operation = matches!(
         &job.command,
         Command::Convert
@@ -703,7 +729,34 @@ fn run_edit(
                 Command::Typing { word: Some(_), .. } | Command::Undo
             );
         let capture = if is_text_control(control) {
-            read_text_pattern(&element)
+            let initial = read_text_pattern(&element);
+            if let (
+                Command::Typing {
+                    word: Some(word), ..
+                },
+                Ok((document, selection)),
+            ) = (&job.command, &initial)
+                && let Some(token) = word.strip_suffix(' ')
+                && space_pending(document, selection, token)
+            {
+                // Only retry reads, before selecting or publishing anything.
+                // Never restart a paste after an uncertain result.
+                let updated = wait_for_space(token, || {
+                    if editor
+                        .canceled
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Acquire))
+                        || editor.focused()?.0 != identity
+                    {
+                        return Err(changed());
+                    }
+                    read_text_pattern(&element)
+                })?;
+                timing.phase("waiting for typed space");
+                Ok(updated)
+            } else {
+                initial
+            }
         } else if is_editor_wrapper(control) && (chromium || has_writable_value(&element)?) {
             Err(unsupported())
         } else {
@@ -750,7 +803,7 @@ fn run_edit(
                 Ok(())
             };
             use super::clipboard_edit::Command as CopyCommand;
-            let started = Instant::now();
+            let started = job.queued;
             let mut automatic = false;
             let command = match &job.command {
                 Command::Convert => CopyCommand::Cycle,
@@ -758,24 +811,8 @@ fn run_edit(
                 Command::Case => CopyCommand::Case,
                 Command::Transliterate => CopyCommand::Transliterate,
                 Command::Undo => CopyCommand::Undo,
-                Command::Typing {
-                    word: Some(word),
-                    protect,
-                    ..
-                } => {
-                    let (Some(vocabulary), Some(source)) = (vocabulary, source) else {
-                        return Ok(());
-                    };
-                    let Some(typed) = word.strip_suffix(' ') else {
-                        return Ok(());
-                    };
-                    let (suggestion, reason) =
-                        vocabulary.decision(dictionary, typed, source, &job.cycle, *protect)?;
-                    timing.phase("dictionary");
-                    timing.dictionary(reason);
-                    let Some((replacement, language)) = suggestion else {
-                        timing.applied(false);
-                        diagnostics::automatic(report, started, reason, Some(source), None);
+                Command::Typing { word: Some(_), .. } => {
+                    let Some((replacement, language)) = candidate else {
                         return Ok(());
                     };
                     automatic = true;
@@ -1003,10 +1040,13 @@ fn run_edit(
             }
             match (word, source, vocabulary) {
                 (Some(word), Some(source), Some(vocabulary)) => {
-                    let start = Instant::now();
+                    let start = job.queued;
                     let mut reason = Decision::Unverified;
                     let result = session.correct_word(&mut editor, &word, |token| {
                         timing.phase("range verification");
+                        if candidate.is_some() {
+                            return Ok(candidate);
+                        }
                         let (suggestion, decision) =
                             vocabulary.decision(dictionary, token, source, &job.cycle, protect)?;
                         timing.phase("dictionary");
@@ -1426,6 +1466,26 @@ impl Accessible<'_> {
         range: Range<usize>,
     ) -> io::Result<()> {
         wait_for_selection(expected, range, || self.snapshot())
+    }
+}
+
+fn space_pending(document: &[u16], selection: &Range<usize>, token: &str) -> bool {
+    selection.is_empty() && typing::verified_suffix(document, selection.end, token).is_some()
+}
+
+// Some providers publish the word, then the space, then the new caret.
+// Keep the wait bounded and stop as soon as a different range is reported.
+fn wait_for_space(
+    token: &str,
+    mut read: impl FnMut() -> io::Result<(Vec<u16>, Range<usize>)>,
+) -> io::Result<(Vec<u16>, Range<usize>)> {
+    let deadline = Instant::now() + Duration::from_millis(50);
+    loop {
+        thread::sleep(Duration::from_millis(5));
+        let (document, selection) = read()?;
+        if !space_pending(&document, &selection, token) || Instant::now() >= deadline {
+            return Ok((document, selection));
+        }
     }
 }
 
@@ -2013,6 +2073,27 @@ fn changed() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_space_and_caret_are_read_before_any_selection() {
+        let text: Vec<_> = "ghbdtn\u{a0}".encode_utf16().collect();
+        assert!(space_pending(&text, &(6..6), "ghbdtn"));
+        assert!(!space_pending(&text, &(0..6), "ghbdtn"));
+        assert!(!space_pending(&text, &(6..6), "other"));
+        let mut frames = [6..6, 7..7].into_iter();
+        let (doc, selection) =
+            wait_for_space("ghbdtn", || Ok((text.clone(), frames.next().unwrap()))).unwrap();
+        assert_eq!(
+            typing::verified_auto_word(&doc, selection.end, "ghbdtn"),
+            Some((0..7, '\u{a0}'))
+        );
+        assert_eq!(
+            wait_for_space("ghbdtn", || Err(changed()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
 
     #[test]
     fn waits_for_caret_after_text_changes_and_rejects_the_wrong_field() {
