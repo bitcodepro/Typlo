@@ -2,7 +2,6 @@ use crate::windows::{
     self,
     clipio::{Clip, Kind},
     history::{Entry, History, Limits, read_entry},
-    lan_clipboard,
 };
 use crate::{appearance, config, locale, locale::text as tr};
 use eframe::egui::{self, Color32, RichText};
@@ -101,9 +100,6 @@ pub fn run(
                         }
                     })?;
             }
-            let lan_paired =
-                lan_clipboard::paired_address(&profile).is_ok_and(|peer| peer.is_some());
-            let lan_job = lan_clipboard::jobs::status(&profile).ok().flatten();
             let mut view = Window {
                 data_version: store.data_version()?,
                 history_check: Instant::now(),
@@ -119,9 +115,6 @@ pub fn run(
                 search: None,
                 search_worker: None,
                 select_search_result: false,
-                received_only: false,
-                received_size: None,
-                received_size_job: None,
                 selected: None,
                 total: 0,
                 more: false,
@@ -130,14 +123,6 @@ pub fn run(
                 thumbnail_job: None,
                 formatting: None,
                 status: String::new(),
-                lan_paired,
-                lan_transfer: None,
-                lan_job,
-                lan_check: Instant::now(),
-                delete_received: None,
-                deleting_received: None,
-                legacy_size: None,
-                legacy_size_job: None,
                 ocr: None,
                 viewer: None,
                 edit: None,
@@ -177,9 +162,6 @@ struct Window {
     search: Option<Search>,
     search_worker: Option<mpsc::Sender<SearchRequest>>,
     select_search_result: bool,
-    received_only: bool,
-    received_size: Option<u64>,
-    received_size_job: Option<mpsc::Receiver<io::Result<u64>>>,
     selected: Option<i64>,
     total: usize,
     more: bool,
@@ -188,14 +170,6 @@ struct Window {
     thumbnail_job: Option<ThumbnailJob>,
     formatting: Option<(i64, bool)>,
     status: String,
-    lan_paired: bool,
-    lan_transfer: Option<mpsc::Receiver<io::Result<()>>>,
-    lan_job: Option<lan_clipboard::jobs::Job>,
-    lan_check: Instant,
-    delete_received: Option<i64>,
-    deleting_received: Option<(i64, mpsc::Receiver<io::Result<()>>)>,
-    legacy_size: Option<(i64, Option<u64>)>,
-    legacy_size_job: Option<(i64, mpsc::Receiver<io::Result<u64>>)>,
     ocr: Option<Ocr>,
     viewer: Option<Viewer>,
     edit: Option<EntryEdit>,
@@ -220,7 +194,6 @@ struct Search {
 
 struct SearchRequest {
     query: String,
-    received_only: bool,
     image_terms: String,
     cancel: Arc<AtomicBool>,
     reply: mpsc::SyncSender<io::Result<SearchResults>>,
@@ -292,7 +265,6 @@ fn search_history(
     store: &History,
     cache: &mut SearchCache,
     query: &str,
-    received_only: bool,
     image_terms: &str,
     canceled: impl Fn() -> bool,
 ) -> io::Result<SearchResults> {
@@ -306,9 +278,6 @@ fn search_history(
         for row in &cache.rows {
             if canceled() {
                 return Err(io::ErrorKind::Interrupted.into());
-            }
-            if received_only && !received_file(&row.entry) {
-                continue;
             }
             let mut rank = queries
                 .iter()
@@ -374,25 +343,23 @@ fn search_history(
                 long,
             }
         };
-        if !received_only || received_file(&row.entry) {
-            let mut rank = queries
-                .iter()
-                .position(|query| row.matches(query, image_terms));
-            if rank != Some(0) && row.long && row.full.is_none() {
-                match full_search_text(store, row.entry.id) {
-                    Ok(text) => {
-                        let full = queries.iter().position(|query| text.contains(query));
-                        rank = best(rank, full);
-                        row.full = Some(text);
-                    }
-                    Err(_) => result.unreadable += 1,
+        let mut rank = queries
+            .iter()
+            .position(|query| row.matches(query, image_terms));
+        if rank != Some(0) && row.long && row.full.is_none() {
+            match full_search_text(store, row.entry.id) {
+                Ok(text) => {
+                    let full = queries.iter().position(|query| text.contains(query));
+                    rank = best(rank, full);
+                    row.full = Some(text);
                 }
+                Err(_) => result.unreadable += 1,
             }
-            match rank {
-                Some(0) => result.entries.push(row.entry.clone()),
-                Some(_) => other_layout.push(row.entry.clone()),
-                None => {}
-            }
+        }
+        match rank {
+            Some(0) => result.entries.push(row.entry.clone()),
+            Some(_) => other_layout.push(row.entry.clone()),
+            None => {}
         }
         let bytes = row.bytes();
         if cache_bytes + bytes <= cache.max_bytes {
@@ -416,7 +383,7 @@ fn search_history(
 fn search_revision(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, [u8; 32])> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    for column in [3, 5, 10] {
+    for column in [3, 5, 9] {
         let bytes = row.get_ref(column)?.as_blob_or_null()?.unwrap_or_default();
         hash.update((bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
@@ -460,7 +427,6 @@ fn start_history_search(
                         reader.as_ref().expect("history reader opened"),
                         &mut cache,
                         &request.query,
-                        request.received_only,
                         &request.image_terms,
                         canceled,
                     )
@@ -517,9 +483,6 @@ enum Choice {
     View(i64),
     Edit(i64),
     Ocr(i64),
-    Send(i64),
-    ShowReceived(i64),
-    DeleteReceived(i64),
 }
 
 impl eframe::App for Window {
@@ -534,12 +497,9 @@ impl eframe::App for Window {
     fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.update_cursor_blink(root.ctx());
         self.poll_ocr(root, window(frame));
-        self.poll_lan_transfer(root.ctx());
-        self.poll_received_delete(root.ctx());
         if self.previous.try_recv().is_ok()
             && self.viewer.is_none()
             && self.edit.is_none()
-            && self.delete_received.is_none()
             && let Ok(Some(id)) = self.store.previous()
         {
             self.apply(Choice::Paste(id, false), root, window(frame));
@@ -594,7 +554,7 @@ impl eframe::App for Window {
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
         if self.viewer.is_none() && self.focus_seen && !focused {
-            if self.ocr.is_some() || self.deleting_received.is_some() {
+            if self.ocr.is_some() {
                 root.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::Visible(false));
             } else {
@@ -606,9 +566,6 @@ impl eframe::App for Window {
             if self.edit.take().is_some() {
                 return;
             }
-            if self.delete_received.take().is_some() {
-                return;
-            }
             self.close(root);
             return;
         }
@@ -618,11 +575,9 @@ impl eframe::App for Window {
         }
         self.poll_history(root.ctx());
         self.poll_search();
-        self.poll_received_size();
-        self.poll_legacy_size(root.ctx());
         self.poll_thumbnail(root.ctx());
         // Reserve Enter before egui can use it to activate a focused button.
-        let paste = if self.delete_received.is_none() && self.edit.is_none() {
+        let paste = if self.edit.is_none() {
             history_paste_key(root)
         } else {
             None
@@ -633,8 +588,7 @@ impl eframe::App for Window {
             .show(root, |ui| {
                 ui.set_min_size(ui.available_size());
                 self.search_box(ui, &palette);
-                self.received_filter(ui);
-                let command = if self.delete_received.is_some() || self.edit.is_some() { None } else { self.keys(ui, paste) };
+                let command = if self.edit.is_some() { None } else { self.keys(ui, paste) };
                 let footer = tr("history.hints", "Enter paste · Shift+Enter plain · Ctrl+T text from image · Ctrl+P pin · Del delete · right click: more");
                 egui::Panel::bottom("history-footer")
                     .resizable(false)
@@ -645,7 +599,6 @@ impl eframe::App for Window {
                         if !self.status.is_empty() {
                             ui.label(RichText::new(&self.status).size(11.5).color(palette.muted));
                         }
-                        self.lan_footer(ui);
                     });
                 let rows_height = ui.available_height().max(28.);
                 let clicked = self.rows(ui, &palette, rows_height);
@@ -653,14 +606,13 @@ impl eframe::App for Window {
                     self.apply(action, ui, window(frame));
                 }
             });
-        self.confirm_received_delete(root);
         self.edit_dialog(root);
     }
 }
 
 impl Window {
     fn filtered(&self) -> bool {
-        self.received_only || !self.query.trim().is_empty()
+        !self.query.trim().is_empty()
     }
 
     fn items(&self) -> &[Entry] {
@@ -740,70 +692,8 @@ impl Window {
             self.data_version = version;
             if self.filtered() {
                 self.filter(ctx);
-            }
-            if self.received_only {
-                self.refresh_received_size(ctx);
-            }
-            if !self.filtered() {
+            } else {
                 self.reconcile_selection();
-            }
-        }
-    }
-
-    fn received_filter(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.add_space(12.);
-            if ui
-                .selectable_label(
-                    self.received_only,
-                    tr("rust.lan.receivedFilter", "Received files"),
-                )
-                .clicked()
-            {
-                self.received_only.toggle();
-                self.filter(ui.ctx());
-                self.select_first_match();
-                if self.received_only {
-                    self.refresh_received_size(ui.ctx());
-                }
-            }
-            if self.received_only {
-                if let Some(bytes) = self.received_size {
-                    ui.weak(format!("{:.1} MiB", bytes as f64 / (1024. * 1024.)));
-                }
-                if ui
-                    .small_button(tr("rust.lan.openFolder", "Open folder"))
-                    .clicked()
-                    && let Err(error) = lan_clipboard::open_received_folder(&self.profile)
-                {
-                    self.status = error.to_string();
-                }
-            }
-        });
-    }
-
-    fn refresh_received_size(&mut self, ctx: &egui::Context) {
-        if self.received_size_job.is_some() {
-            return;
-        }
-        let (sender, receiver) = mpsc::sync_channel(1);
-        let profile = self.profile.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let _ = sender.send(lan_clipboard::received_bytes(&profile));
-            ctx.request_repaint();
-        });
-        self.received_size_job = Some(receiver);
-    }
-
-    fn poll_received_size(&mut self) {
-        if let Some(receiver) = &self.received_size_job {
-            match receiver.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => {}
-                result => {
-                    self.received_size = result.ok().and_then(Result::ok);
-                    self.received_size_job = None;
-                }
             }
         }
     }
@@ -900,11 +790,9 @@ impl Window {
         if !self.filtered() {
             return;
         }
-        let received_only = self.received_only;
         self.entries = self
             .recent
             .iter()
-            .filter(|entry| !received_only || received_file(entry))
             .filter(|entry| {
                 entry_matches(entry, &query)
                     || entry.kind == Kind::Image
@@ -916,7 +804,6 @@ impl Window {
         let (sender, reply) = mpsc::sync_channel(1);
         let request = SearchRequest {
             query,
-            received_only,
             image_terms: tr("history.imageSearch", "image picture").to_owned(),
             cancel: Arc::clone(&cancel),
             reply: sender,
@@ -1129,31 +1016,10 @@ impl Window {
                         ui.visuals().text_color(),
                     );
                 }
-                let send_area = egui::Rect::from_min_size(
+                let edit_area = egui::Rect::from_min_size(
                     egui::pos2(row.right() - 29., y),
                     egui::vec2(22., 22.),
                 );
-                let can_send = !self.lan_busy();
-                let send = ui
-                    .scope_builder(egui::UiBuilder::new().max_rect(send_area), |ui| {
-                        ui.add_enabled_ui(can_send, |ui| {
-                            ui.put(send_area, egui::Button::new("↗").small())
-                        })
-                        .inner
-                    })
-                    .inner
-                    .on_hover_text(if self.lan_paired {
-                        tr("rust.lan.send", "Send to paired computer")
-                    } else {
-                        tr(
-                            "rust.lan.setup",
-                            "Pair another computer in Clipboard sharing settings",
-                        )
-                    });
-                if send.clicked() {
-                    choice = Some(Choice::Send(entry.id));
-                }
-                let edit_area = send_area.translate(egui::vec2(-26., 0.));
                 if ui
                     .put(edit_area, egui::Button::new("✎").small())
                     .on_hover_text(tr("rust.history.edit", "Edit clipboard item"))
@@ -1163,7 +1029,7 @@ impl Window {
                 }
                 if entry.pinned {
                     ui.painter().text(
-                        egui::pos2(row.right() - 58., y),
+                        egui::pos2(row.right() - 32., y),
                         egui::Align2::RIGHT_TOP,
                         "📌",
                         egui::FontId::proportional(13.),
@@ -1172,7 +1038,10 @@ impl Window {
                 }
                 let content = egui::Rect::from_min_max(
                     egui::pos2(x + 28., y),
-                    egui::pos2(row.right() - 76., row.bottom() - 2.),
+                    egui::pos2(
+                        row.right() - if entry.pinned { 50. } else { 33. },
+                        row.bottom() - 2.,
+                    ),
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
                     ui.set_clip_rect(ui.clip_rect().intersect(content));
@@ -1295,20 +1164,11 @@ impl Window {
                         .formatted
                         .then(|| tr("history.formatted", "Formatted"));
                     let age = entry.used_at.map(relative_age);
-                    let transfer_size = entry
-                        .received_bytes
-                        .or_else(|| {
-                            self.legacy_size
-                                .filter(|(id, _)| *id == entry.id)
-                                .and_then(|(_, bytes)| bytes)
-                        })
-                        .map(file_size);
                     let meta = [
                         Some(meta.as_str()),
                         formatted,
                         entry.source.as_deref(),
                         age.as_deref(),
-                        transfer_size.as_deref(),
                     ]
                     .into_iter()
                     .flatten()
@@ -1376,26 +1236,6 @@ impl Window {
                             "Ctrl+T",
                             Choice::Ocr(entry.id),
                             self.ocr.is_none() && windows::ocr::available(),
-                        );
-                    }
-                    item(
-                        tr("rust.lan.send", "Send to paired computer"),
-                        "",
-                        Choice::Send(entry.id),
-                        can_send,
-                    );
-                    if received_file(&entry) {
-                        item(
-                            tr("rust.lan.showReceived", "Show in File Explorer"),
-                            "",
-                            Choice::ShowReceived(entry.id),
-                            true,
-                        );
-                        item(
-                            tr("rust.lan.deleteReceived", "Delete entry and files…"),
-                            "",
-                            Choice::DeleteReceived(entry.id),
-                            self.deleting_received.is_none(),
                         );
                     }
                     menu.separator();
@@ -1568,215 +1408,10 @@ impl Window {
                 self.start_ocr(id, ui.ctx().clone())
             }
             Choice::Ocr(_) => Ok(()),
-            Choice::Send(id) => self.start_lan_transfer(id, false, ui.ctx().clone()),
-            Choice::ShowReceived(id) => lan_clipboard::received::show(&self.profile, id),
-            Choice::DeleteReceived(id) => {
-                self.delete_received = Some(id);
-                Ok(())
-            }
         })();
         if let Err(error) = result {
             self.status = error.to_string();
         }
-    }
-
-    fn lan_busy(&self) -> bool {
-        self.lan_transfer.is_some()
-            || self.lan_job.as_ref().is_some_and(|job| {
-                matches!(
-                    job.phase,
-                    lan_clipboard::jobs::Phase::Sending | lan_clipboard::jobs::Phase::Waiting
-                )
-            })
-    }
-
-    fn start_lan_transfer(
-        &mut self,
-        id: i64,
-        retry: bool,
-        context: egui::Context,
-    ) -> io::Result<()> {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-
-        if self.lan_busy() {
-            return Ok(());
-        }
-        if !self.lan_paired {
-            self.status = tr(
-                "rust.lan.setup",
-                "Pair another computer in Clipboard sharing settings",
-            )
-            .into();
-            return Ok(());
-        }
-        if crate::windows::lan_session().is_none() {
-            self.status = tr("rust.lan.manual", "Click Connect on both computers after starting Typlo. Send items with ↗ in history. Disconnect keeps the pairing.").into();
-            return Ok(());
-        }
-        let child = std::process::Command::new(
-            std::env::current_exe()?.with_file_name(crate::windows::update::RESIDENT_EXE),
-        )
-        .arg(if retry { "--lan-retry" } else { "--lan-send" })
-        .arg(&self.profile)
-        .arg(id.to_string())
-        .stderr(std::process::Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()?;
-        let (sender, receiver) = mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            let result = child.wait_with_output().and_then(|output| {
-                if output.status.success() {
-                    return Ok(());
-                }
-                let error = String::from_utf8_lossy(&output.stderr);
-                let error = error
-                    .trim()
-                    .strip_prefix("Typlo Rust: ")
-                    .unwrap_or(error.trim());
-                Err(io::Error::other(if error.is_empty() {
-                    "Clipboard transfer failed"
-                } else {
-                    error
-                }))
-            });
-            let _ = sender.send(result);
-            context.request_repaint();
-        });
-        self.lan_transfer = Some(receiver);
-        self.status.clear();
-        Ok(())
-    }
-
-    fn poll_lan_transfer(&mut self, ctx: &egui::Context) {
-        if let Some(receiver) = &self.lan_transfer {
-            match receiver.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => {}
-                result => {
-                    self.lan_transfer = None;
-                    if let Ok(Err(error)) = result {
-                        self.status = error.to_string();
-                    }
-                    self.lan_check = Instant::now() - Duration::from_secs(1);
-                }
-            }
-        }
-        if (self.lan_paired || self.lan_job.is_some())
-            && self.lan_check.elapsed() >= Duration::from_millis(200)
-        {
-            self.lan_check = Instant::now();
-            if let Ok(job) = lan_clipboard::jobs::status(&self.profile) {
-                self.lan_job = job;
-            }
-        }
-        if self.lan_busy() {
-            ctx.request_repaint_after(Duration::from_millis(200));
-        }
-    }
-
-    fn lan_footer(&mut self, ui: &mut egui::Ui) {
-        use lan_clipboard::jobs::Phase;
-        let Some(job) = self.lan_job.clone() else {
-            if self.lan_transfer.is_some() {
-                ui.label(tr("rust.lan.sending", "Sending…"));
-            }
-            return;
-        };
-        match job.phase {
-            Phase::Sending => {
-                ui.horizontal(|ui| {
-                    if job.total == 0 {
-                        ui.spinner();
-                        ui.label(tr("rust.lan.sending", "Sending…"));
-                    } else {
-                        let fraction = job.done as f32 / job.total as f32;
-                        let label = if job.done >= job.total {
-                            tr("rust.lan.waiting", "Waiting for confirmation…").to_owned()
-                        } else {
-                            format!("{}%", (fraction * 100.) as u32)
-                        };
-                        ui.add(
-                            egui::ProgressBar::new(fraction)
-                                .desired_width(195.)
-                                .text(label),
-                        );
-                    }
-                    if ui.small_button(tr("cancel", "Cancel")).clicked()
-                        && let Err(error) = lan_clipboard::jobs::cancel(&self.profile, &job)
-                    {
-                        self.status = error.to_string();
-                    }
-                });
-            }
-            Phase::Waiting => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(tr(
-                        "rust.lan.awaitingPull",
-                        "Waiting for a reverse connection…",
-                    ))
-                    .on_hover_text(&job.error);
-                    if ui.small_button(tr("cancel", "Cancel")).clicked()
-                        && let Err(error) = lan_clipboard::jobs::cancel(&self.profile, &job)
-                    {
-                        self.status = error.to_string();
-                    }
-                });
-            }
-            Phase::Delivered => {
-                ui.label(tr("rust.lan.sent", "Saved to the other computer’s history"));
-            }
-            Phase::Failed | Phase::Cancelled => {
-                let label = if job.phase == Phase::Cancelled {
-                    tr(
-                        "rust.lan.cancelled",
-                        "Cancelled. Retry checks if it was already received.",
-                    )
-                } else {
-                    &job.error
-                };
-                ui.label(label);
-                if ui
-                    .add_enabled(
-                        !self.lan_busy() && self.lan_paired,
-                        egui::Button::new(tr("rust.lan.retry", "Retry")),
-                    )
-                    .clicked()
-                    && let Err(error) = self.start_lan_transfer(job.entry, true, ui.ctx().clone())
-                {
-                    self.status = error.to_string();
-                }
-            }
-        }
-    }
-
-    fn confirm_received_delete(&mut self, ui: &egui::Ui) {
-        let Some(id) = self.delete_received else {
-            return;
-        };
-        egui::Modal::new(ui.id().with("delete-received")).show(ui.ctx(), |ui| {
-            ui.heading(tr("rust.lan.deleteReceived", "Delete entry and files…"));
-            ui.label(tr(
-                "rust.lan.confirmDelete",
-                "The files from this transfer will be permanently removed from this computer.",
-            ));
-            ui.horizontal(|ui| {
-                if ui.button(tr("cancel", "Cancel")).clicked() {
-                    self.delete_received = None;
-                }
-                if ui.button(tr("history.ctx.delete", "Delete")).clicked() {
-                    let (sender, receiver) = mpsc::sync_channel(1);
-                    let profile = self.profile.clone();
-                    let ctx = ui.ctx().clone();
-                    std::thread::spawn(move || {
-                        let _ = sender.send(lan_clipboard::received::delete(&profile, id));
-                        ctx.request_repaint();
-                    });
-                    self.delete_received = None;
-                    self.deleting_received = Some((id, receiver));
-                }
-            });
-        });
     }
 
     fn edit_dialog(&mut self, ui: &egui::Ui) {
@@ -1823,61 +1458,8 @@ impl Window {
         }
     }
 
-    fn poll_received_delete(&mut self, ctx: &egui::Context) {
-        let Some((id, receiver)) = &self.deleting_received else {
-            return;
-        };
-        let id = *id;
-        let result = match receiver.try_recv() {
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                Err(io::Error::other("File deletion was interrupted"))
-            }
-            Ok(result) => result,
-        };
-        self.deleting_received = None;
-        self.status = match result.and_then(|()| self.reload()) {
-            Ok(()) => {
-                if self.selected == Some(id) {
-                    self.selected = None;
-                }
-                self.entries.retain(|entry| entry.id != id);
-                self.filter(ctx);
-                self.refresh_received_size(ctx);
-                tr("rust.lan.deleted", "Received files removed").into()
-            }
-            Err(error) => error.to_string(),
-        };
-    }
-
-    fn poll_legacy_size(&mut self, ctx: &egui::Context) {
-        if let Some((id, receiver)) = &self.legacy_size_job {
-            match receiver.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => return,
-                result => self.legacy_size = Some((*id, result.ok().and_then(Result::ok))),
-            }
-            self.legacy_size_job = None;
-        }
-        if let Some(id) = self.selected
-            && self.legacy_size.is_none_or(|(done, _)| done != id)
-            && self.selected_index().is_some_and(|index| {
-                let entry = &self.items()[index];
-                entry.received_bytes.is_none() && received_file(entry)
-            })
-        {
-            let profile = self.profile.clone();
-            let ctx = ctx.clone();
-            let (sender, receiver) = mpsc::sync_channel(1);
-            std::thread::spawn(move || {
-                let _ = sender.send(lan_clipboard::received::bytes(&profile, id));
-                ctx.request_repaint();
-            });
-            self.legacy_size_job = Some((id, receiver));
-        }
-    }
-
     fn close(&mut self, ui: &egui::Ui) {
-        if self.ocr.is_some() || self.deleting_received.is_some() {
+        if self.ocr.is_some() {
             self.focus_seen = true;
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -2037,19 +1619,6 @@ impl Palette {
             badge,
             muted,
         }
-    }
-}
-
-fn received_file(entry: &Entry) -> bool {
-    entry.kind == Kind::Files
-        && (entry.received_bytes.is_some() || entry.source.as_deref() == Some("Typlo LAN"))
-}
-
-fn file_size(bytes: u64) -> String {
-    match bytes {
-        0..1024 => format!("{bytes} B"),
-        1024..1_048_576 => format!("{:.1} KiB", bytes as f64 / 1024.),
-        _ => format!("{:.1} MiB", bytes as f64 / 1_048_576.),
     }
 }
 
@@ -2235,7 +1804,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         let _ = ctx.run_ui(RawInput::default(), |ui| {
-            ui.selectable_label(false, "Received files").request_focus();
+            ui.button("Edit clipboard item").request_focus();
         });
         for modifiers in [Modifiers::NONE, Modifiers::SHIFT] {
             let input = RawInput {
@@ -2251,9 +1820,9 @@ mod tests {
             };
             let _ = ctx.run_ui(input, |ui| {
                 assert_eq!(history_paste_key(ui), Some(modifiers.shift));
-                let filter = ui.selectable_label(false, "Received files");
-                assert!(filter.has_focus());
-                assert!(!filter.clicked());
+                let edit = ui.button("Edit clipboard item");
+                assert!(edit.has_focus());
+                assert!(!edit.clicked());
             });
         }
     }
@@ -2284,7 +1853,7 @@ mod tests {
         let reader = writer.background_reader(profile.path())().unwrap();
         let mut cache = SearchCache::default();
         let mut find = |query: &str| {
-            search_history(&reader, &mut cache, query, false, "image", || false)
+            search_history(&reader, &mut cache, query, "image", || false)
                 .unwrap()
                 .entries
                 .into_iter()
@@ -2318,13 +1887,12 @@ mod tests {
         let reader = writer.background_reader(profile.path())().unwrap();
         let mut cache = SearchCache::default();
         for _ in 0..2 {
-            let found: Vec<_> =
-                search_history(&reader, &mut cache, "abc", false, "image", || false)
-                    .unwrap()
-                    .entries
-                    .into_iter()
-                    .map(|entry| entry.preview.chars().take(9).collect::<String>())
-                    .collect();
+            let found: Vec<_> = search_history(&reader, &mut cache, "abc", "image", || false)
+                .unwrap()
+                .entries
+                .into_iter()
+                .map(|entry| entry.preview.chars().take(9).collect::<String>())
+                .collect();
             assert_eq!(found, ["фис xxxxx", "abc short", "фис only"]);
         }
     }
@@ -2342,7 +1910,7 @@ mod tests {
         let reader = writer.background_reader(profile.path())().unwrap();
         let mut cache = SearchCache::default();
         let find = |cache: &mut SearchCache| {
-            search_history(&reader, cache, "хвост", false, "image", || false)
+            search_history(&reader, cache, "хвост", "image", || false)
                 .unwrap()
                 .entries
         };
@@ -2356,7 +1924,7 @@ mod tests {
         let results = find(&mut cache);
         assert_eq!(results.len(), 1);
         assert_ne!(results[0].id, id);
-        let error = search_history(&reader, &mut cache, "хвост", false, "image", || true)
+        let error = search_history(&reader, &mut cache, "хвост", "image", || true)
             .err()
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
@@ -2377,8 +1945,7 @@ mod tests {
         db.execute("UPDATE clips SET preview=x'FF' WHERE id=?1", [broken])
             .unwrap();
         let mut cache = SearchCache::default();
-        let result =
-            search_history(&writer, &mut cache, "needle", false, "image", || false).unwrap();
+        let result = search_history(&writer, &mut cache, "needle", "image", || false).unwrap();
         assert_eq!(result.entries.len(), 1);
         assert_eq!(result.entries[0].preview, "one valid needle");
         assert_eq!(result.unreadable, 1);
@@ -2398,7 +1965,7 @@ mod tests {
         let reader = writer.background_reader(profile.path())().unwrap();
         let mut cache = SearchCache::default();
         let find = |cache: &mut SearchCache| {
-            search_history(&reader, cache, "needle", false, "image", || false).unwrap()
+            search_history(&reader, cache, "needle", "image", || false).unwrap()
         };
         let id = find(&mut cache).entries[0].id;
         let original_allocation = cache.rows[0].preview.as_ptr();
@@ -2444,8 +2011,7 @@ mod tests {
         };
         for _ in 0..2 {
             let result =
-                search_history(&reader, &mut cache, "unique-end", false, "image", || false)
-                    .unwrap();
+                search_history(&reader, &mut cache, "unique-end", "image", || false).unwrap();
             assert_eq!(result.entries.len(), 1);
             assert!(result.entries[0].preview.starts_with("clip 0 "));
             assert!(!cache.complete);
@@ -2476,7 +2042,6 @@ mod tests {
                 worker
                     .send(SearchRequest {
                         query: query.into(),
-                        received_only: false,
                         image_terms: "image".into(),
                         cancel: Arc::clone(&cancel),
                         reply,
@@ -2528,7 +2093,7 @@ mod tests {
             cache = SearchCache::default();
             let started = Instant::now();
             assert_eq!(
-                search_history(&reader, &mut cache, query, false, "image", || false)
+                search_history(&reader, &mut cache, query, "image", || false)
                     .unwrap()
                     .entries
                     .len(),
@@ -2539,7 +2104,7 @@ mod tests {
         for _ in 0..200 {
             let started = Instant::now();
             assert_eq!(
-                search_history(&reader, &mut cache, query, false, "image", || false)
+                search_history(&reader, &mut cache, query, "image", || false)
                     .unwrap()
                     .entries
                     .len(),
@@ -2553,7 +2118,7 @@ mod tests {
                 .unwrap();
             let started = Instant::now();
             assert_eq!(
-                search_history(&reader, &mut cache, query, false, "image", || false)
+                search_history(&reader, &mut cache, query, "image", || false)
                     .unwrap()
                     .entries
                     .len(),
@@ -2589,7 +2154,6 @@ mod tests {
             used_at: None,
             files: None,
             formatted: false,
-            received_bytes: None,
             unreadable: false,
         };
         assert_eq!(selection_index(&[entry(1), entry(2)], Some(2)), Some(1));
