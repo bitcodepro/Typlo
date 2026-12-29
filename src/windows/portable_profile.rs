@@ -132,6 +132,9 @@ pub(super) fn exclude_from_indexing(profile: &Path) -> (usize, Option<(PathBuf, 
     failed
 }
 
+// Older profiles can contain files referenced by existing clipboard entries.
+const LEGACY_FILES: &str = "Received files";
+
 fn migrate(source: &Path, destination: &Path) -> io::Result<()> {
     if destination.try_exists()? || !source.try_exists()? {
         return Ok(());
@@ -168,23 +171,18 @@ fn migrate(source: &Path, destination: &Path) -> io::Result<()> {
     }
     for name in [
         "settings.json",
-        "lan-clipboard-identity",
-        "lan-clipboard-peer.json",
         "snippet-pins.json",
         "latest-screenshot.png",
         "latest-screenshot.png.dpapi",
         "diagnostics.json",
-        "Received files",
+        LEGACY_FILES,
         "logs",
-        "lan-outbox",
     ] {
         copy(&source.join(name), &staging.path().join(name))?;
     }
     if staging.path().join("history.sqlite3").is_file() {
-        super::history::History::open(staging.path())?.rebase_received_files(
-            &super::lan_clipboard::received_folder(source),
-            &super::lan_clipboard::received_folder(destination),
-        )?;
+        super::history::History::open(staging.path())?
+            .rebase_file_paths(&source.join(LEGACY_FILES), &destination.join(LEGACY_FILES))?;
     }
     // Publish the entire profile at once. The original remains available to old builds.
     fs::rename(staging.path(), destination)
@@ -223,7 +221,6 @@ mod tests {
         windows::{
             clipio::Clip,
             history::{History, Limits},
-            lan_clipboard,
         },
     };
 
@@ -307,11 +304,11 @@ mod tests {
     }
 
     #[test]
-    fn portable_migration_preserves_data_and_rebases_received_file_paths() {
+    fn portable_migration_preserves_data_and_rebases_legacy_file_paths() {
         let fixture = tempfile::tempdir().unwrap();
         let old = fixture.path().join("legacy");
         let data = fixture.path().join("data");
-        let transfer = lan_clipboard::received_folder(&old).join("Transfer-Abc123");
+        let transfer = old.join(LEGACY_FILES).join("Transfer-Abc123");
         fs::create_dir_all(&transfer).unwrap();
         let old_file = transfer.join("sample.txt");
         fs::write(&old_file, b"plaintext").unwrap();
@@ -320,10 +317,6 @@ mod tests {
             ..Default::default()
         };
         config::save(&old, &config).unwrap();
-        let peer = fixture.path().join("peer");
-        let code = lan_clipboard::invite(&peer).unwrap();
-        lan_clipboard::pair(&old, &code, "").unwrap();
-        let identity = lan_clipboard::invite(&old).unwrap();
         let mut clip =
             Clip::from_legacy(3, old_file.to_string_lossy().as_bytes().to_vec(), None).unwrap();
         clip.set_editable_text("Caption\r\n").unwrap();
@@ -340,17 +333,12 @@ mod tests {
             assert_ne!(attributes & NOT_CONTENT_INDEXED, 0, "{path:?}");
         }
         assert_eq!(config::load(&data).unwrap().history_items, 73);
-        assert_eq!(lan_clipboard::invite(&data).unwrap(), identity);
-        assert_eq!(
-            lan_clipboard::paired_address(&data).unwrap(),
-            Some(String::new())
-        );
         let portable = History::open(&data).unwrap();
         let entry = portable.list(0).unwrap().remove(0);
         assert_eq!(entry.id, id);
         assert!(entry.pinned);
         let migrated = portable.load(id).unwrap().unwrap();
-        let new_file = lan_clipboard::received_folder(&data).join("Transfer-Abc123/sample.txt");
+        let new_file = data.join(LEGACY_FILES).join("Transfer-Abc123/sample.txt");
         assert_eq!(Path::new(&migrated.text()), new_file);
         assert_eq!(migrated.editable_text(), "Caption\r\n");
         assert_eq!(fs::read(new_file).unwrap(), b"plaintext");

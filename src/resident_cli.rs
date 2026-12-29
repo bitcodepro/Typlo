@@ -196,16 +196,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [mode, profile, report] if mode == "--measure-resident" => {
             typlo_rust::windows::run_measurement(Path::new(profile), Path::new(report))?;
         }
-        #[cfg(windows)]
-        [mode, profile, peer] if mode == "--prepare-lan-fixture" => {
-            use typlo_rust::windows::lan_clipboard::{invite, pair};
-            let profile = Path::new(profile);
-            let peer = Path::new(peer);
-            let left = invite(profile)?;
-            let right = invite(peer)?;
-            pair(profile, &right, "")?;
-            pair(peer, &left, "")?;
-        }
         #[cfg(target_os = "macos")]
         [mode, archive, version, digest] if mode == "--verify-macos-update" => {
             typlo_rust::unix_update::verify_package(Path::new(archive), version, digest)?
@@ -213,22 +203,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(windows)]
         [mode, archive, version, digest] if mode == "--verify-update-package" => {
             typlo_rust::windows::update::verify_package(Path::new(archive), version, digest)?
-        }
-        #[cfg(windows)]
-        [mode, profile, entry] if mode == "--lan-send" => {
-            typlo_rust::windows::lan_clipboard::jobs::run(
-                &helper_profile(Some(profile))?,
-                entry.parse()?,
-                false,
-            )?
-        }
-        #[cfg(windows)]
-        [mode, profile, entry] if mode == "--lan-retry" => {
-            typlo_rust::windows::lan_clipboard::jobs::run(
-                &helper_profile(Some(profile))?,
-                entry.parse()?,
-                true,
-            )?
         }
         #[cfg(windows)]
         [mode, version, hash] if mode == "--install-update" => {

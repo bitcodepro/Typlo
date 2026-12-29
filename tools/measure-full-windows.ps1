@@ -66,29 +66,6 @@ public static class TyploBenchmarkDesktop {
 }
 '@
 
-function Start-Trial([string]$Exe, [string[]]$Arguments, [string]$LocalData) {
-    $spec = [Diagnostics.ProcessStartInfo]::new($Exe)
-    $spec.UseShellExecute = $false
-    $spec.CreateNoWindow = $true
-    $spec.RedirectStandardError = $true
-    $spec.WorkingDirectory = Split-Path -Parent $Exe
-    foreach ($argument in $Arguments) { $spec.ArgumentList.Add($argument) }
-    if ($LocalData) { $spec.Environment['LOCALAPPDATA'] = $LocalData }
-    [Diagnostics.Process]::Start($spec)
-}
-
-function Test-LanPort {
-    $client = [Net.Sockets.TcpClient]::new([Net.Sockets.AddressFamily]::InterNetwork)
-    try {
-        $client.Connect([Net.IPAddress]::Loopback,49237)
-        $true
-    } catch [Net.Sockets.SocketException] {
-        $false
-    } finally {
-        $client.Dispose()
-    }
-}
-
 function Write-TrialSettings([string]$Profile, [bool]$IsCSharp) {
     [IO.Directory]::CreateDirectory($Profile) | Out-Null
     $bindings = [ordered]@{
@@ -136,15 +113,6 @@ function Measure-Trial([string]$Implementation,[int]$Run) {
         $readyText = 'Typlo Rust background ready'
         $exe = $rust
         $arguments = @('--measure-resident',$profile,$readyFile)
-        if ($Implementation -eq 'RustPaired') {
-            if (Test-LanPort) { throw 'Port 49237 is already in use' }
-            $pair = Start-Trial $rust @('--prepare-lan-fixture',$profile,(Join-Path $trial 'peer')) $local
-            try {
-                $errorOutput = $pair.StandardError.ReadToEnd()
-                $pair.WaitForExit()
-                if ($pair.ExitCode -ne 0) { throw "Could not prepare a paired profile. $errorOutput" }
-            } finally { $pair.Dispose() }
-        }
     }
 
     $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -161,7 +129,6 @@ function Measure-Trial([string]$Implementation,[int]$Run) {
             throw 'C# could not register all benchmark hotkeys'
         }
         Start-Sleep -Milliseconds 900
-        if ($Implementation -eq 'RustPaired' -and (Test-LanPort)) { throw 'The paired Rust profile opened a LAN listener without Connect' }
         $process.Refresh()
         $cpu = $process.TotalProcessorTime.TotalMilliseconds
         $idle = [Diagnostics.Stopwatch]::StartNew()
@@ -186,7 +153,7 @@ $desktopName = 'TyploBench-' + [Guid]::NewGuid().ToString('N')
 $desktop = [TyploBenchmarkDesktop]::Open($desktopName)
 try {
     $raw = for ($run=1; $run -le $Runs; $run++) {
-        $order = if ($run % 2) { @('CSharp','Rust','RustPaired') } else { @('RustPaired','Rust','CSharp') }
+        $order = if ($run % 2) { @('CSharp','Rust') } else { @('Rust','CSharp') }
         foreach ($implementation in $order) { Measure-Trial $implementation $run }
     }
 } finally {

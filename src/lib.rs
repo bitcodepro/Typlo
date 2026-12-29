@@ -56,8 +56,6 @@ pub mod capture;
 pub mod capture_view;
 #[cfg(all(windows, feature = "gui"))]
 pub mod history_view;
-#[cfg(all(windows, feature = "gui"))]
-pub mod lan_clipboard_view;
 #[cfg(all(
     feature = "gui",
     any(windows, target_os = "linux", target_os = "macos")

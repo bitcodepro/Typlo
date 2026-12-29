@@ -54,7 +54,6 @@ pub struct Entry {
     pub used_at: Option<i64>,
     pub files: Option<usize>,
     pub formatted: bool,
-    pub received_bytes: Option<u64>,
     pub unreadable: bool,
 }
 
@@ -70,7 +69,6 @@ impl Entry {
             used_at: None,
             files: None,
             formatted: false,
-            received_bytes: None,
             unreadable: true,
         }
     }
@@ -78,8 +76,8 @@ impl Entry {
 
 macro_rules! entry_query {
     ($suffix:literal) => {
-        concat!("SELECT c.id,c.kind,c.pinned,c.preview,c.bytes,d.source,d.used_at,d.files,COALESCE(d.formatted,0),r.bytes,c.fingerprint
-             FROM clips c LEFT JOIN clip_details d ON d.clip_id=c.id LEFT JOIN lan_received_files r ON r.clip_id=c.id
+        concat!("SELECT c.id,c.kind,c.pinned,c.preview,c.bytes,d.source,d.used_at,d.files,COALESCE(d.formatted,0),c.fingerprint
+             FROM clips c LEFT JOIN clip_details d ON d.clip_id=c.id
              ORDER BY c.pinned DESC,c.display_order DESC,c.id DESC", $suffix)
     };
 }
@@ -100,10 +98,9 @@ pub(crate) fn read_entry(row: &rusqlite::Row<'_>, cached: Option<&Entry>) -> io:
             row.get(6)?,
             row.get::<_, Option<i64>>(7)?,
             row.get(8)?,
-            row.get::<_, Option<i64>>(9)?,
         ))
     };
-    let (id, kind, pinned, preview, bytes, source, used_at, files, formatted, received_bytes) =
+    let (id, kind, pinned, preview, bytes, source, used_at, files, formatted) =
         read().map_err(io::Error::other)?;
     let kind = match kind {
         1 => Kind::Text,
@@ -131,14 +128,8 @@ pub(crate) fn read_entry(row: &rusqlite::Row<'_>, cached: Option<&Entry>) -> io:
         used_at,
         files: files.and_then(|count| usize::try_from(count).ok()),
         formatted,
-        received_bytes: received_bytes.and_then(|bytes| u64::try_from(bytes).ok()),
         unreadable: false,
     })
-}
-
-pub(super) struct Received<'a> {
-    pub receipt: Option<(&'a [u8; 32], &'a [u8; 16])>,
-    pub files: Option<(&'a str, u64)>,
 }
 
 impl History {
@@ -195,11 +186,6 @@ impl History {
              CREATE TABLE IF NOT EXISTS clip_details(
                 clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,
                 source BLOB, used_at INTEGER NOT NULL, files INTEGER, formatted INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS lan_receipts(
-                peer BLOB NOT NULL, transfer BLOB NOT NULL, PRIMARY KEY(peer, transfer));
-             CREATE TABLE IF NOT EXISTS lan_received_files(
-                clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,
-                folder TEXT NOT NULL, bytes INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS order_clock(id INTEGER PRIMARY KEY CHECK(id=1), value INTEGER NOT NULL);
              INSERT OR IGNORE INTO order_clock VALUES(1,0);"
         ).map_err(io::Error::other)?;
@@ -276,56 +262,13 @@ impl History {
         image: Option<&ImagePreview>,
         source: Option<&str>,
     ) -> io::Result<()> {
-        self.store_entry(clip, limits, image, source, None)
-            .map(|_| ())
-    }
-
-    pub(super) fn store_received(
-        &mut self,
-        clip: &Clip,
-        limits: Limits,
-        image: Option<&ImagePreview>,
-        received: Received<'_>,
-    ) -> io::Result<bool> {
-        self.store_entry(clip, limits, image, Some("Typlo LAN"), Some(received))
-    }
-
-    pub(super) fn has_receipt(&self, peer: &[u8; 32], transfer: &[u8; 16]) -> io::Result<bool> {
-        self.db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM lan_receipts WHERE peer=?1 AND transfer=?2)",
-                params![peer.as_slice(), transfer.as_slice()],
-                |row| row.get(0),
-            )
-            .map_err(io::Error::other)
-    }
-
-    fn store_entry(
-        &mut self,
-        clip: &Clip,
-        limits: Limits,
-        image: Option<&ImagePreview>,
-        source: Option<&str>,
-        received: Option<Received<'_>>,
-    ) -> io::Result<bool> {
-        let must_keep = received.is_some();
-        let limit_error = || {
-            io::Error::new(
-                io::ErrorKind::FileTooLarge,
-                "Clipboard history limits would discard this entry",
-            )
-        };
         let size = clip.size() as u64;
         if size == 0
             || size > limits.max_total
             || (clip.kind == Kind::Image && size > limits.max_image as u64)
             || (clip.kind != Kind::Image && size > limits.max_text as u64)
         {
-            return if must_keep {
-                Err(limit_error())
-            } else {
-                Ok(false)
-            };
+            return Ok(());
         }
         let fingerprint = fingerprint(&self.key, clip);
         let text = clip.text();
@@ -336,17 +279,6 @@ impl History {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(io::Error::other)?;
-        if let Some((peer, transfer)) = received.as_ref().and_then(|item| item.receipt)
-            && tx
-                .execute(
-                    "INSERT OR IGNORE INTO lan_receipts(peer, transfer) VALUES(?1, ?2)",
-                    params![peer.as_slice(), transfer.as_slice()],
-                )
-                .map_err(io::Error::other)?
-                == 0
-        {
-            return Ok(false);
-        }
         let order = next_order(&tx)?;
         let id: i64 = tx.query_row(
             "INSERT INTO clips(kind,fingerprint,payload,preview,bytes,display_order,last_used) VALUES(?1,?2,?3,?4,?5,?6,?6)
@@ -370,24 +302,8 @@ impl History {
                 params![id, png, image.dimensions.0, image.dimensions.1],
             ).map_err(io::Error::other)?;
         }
-        if let Some((folder, bytes)) = received.and_then(|item| item.files) {
-            tx.execute("INSERT OR REPLACE INTO lan_received_files(clip_id, folder, bytes) VALUES(?1,?2,?3)",
-                params![id, folder, i64::try_from(bytes).map_err(io::Error::other)?]).map_err(io::Error::other)?;
-        }
         trim(&tx, limits, id)?;
-        if must_keep
-            && !tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM clips WHERE id=?1)",
-                    [id],
-                    |row| row.get::<_, bool>(0),
-                )
-                .map_err(io::Error::other)?
-        {
-            return Err(limit_error());
-        }
-        tx.commit().map_err(io::Error::other)?;
-        Ok(true)
+        tx.commit().map_err(io::Error::other)
     }
 
     #[cfg(feature = "gui")]
@@ -678,19 +594,7 @@ impl History {
         Ok(())
     }
 
-    pub(super) fn received_location(&self, id: i64) -> io::Result<(Option<String>, bool)> {
-        let (folder, source): (Option<String>, Option<Vec<u8>>) = self.db.query_row(
-            "SELECT r.folder,d.source FROM clips c LEFT JOIN lan_received_files r ON r.clip_id=c.id
-             LEFT JOIN clip_details d ON d.clip_id=c.id WHERE c.id=?1 AND c.kind=3",
-            [id], |row| Ok((row.get(0)?,row.get(1)?))).optional().map_err(io::Error::other)?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "File entry no longer exists"))?;
-        let legacy = source
-            .and_then(|blob| unprotect(&blob).ok())
-            .is_some_and(|source| source == b"Typlo LAN");
-        Ok((folder, legacy))
-    }
-
-    pub(super) fn rebase_received_files(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+    pub(super) fn rebase_file_paths(&mut self, from: &Path, to: &Path) -> io::Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -738,17 +642,10 @@ impl History {
                 .optional()
                 .map_err(io::Error::other)?;
             if let Some(duplicate) = duplicate {
-                // Another entry already points at the rebased files. Merge this one into it:
-                // keep its pin and received-files record, then drop the stale original.
+                // Keep the pin when merging duplicate file paths.
                 tx.execute(
                     "UPDATE clips SET pinned=MAX(pinned,(SELECT pinned FROM clips WHERE id=?2))
                      WHERE id=?1",
-                    params![duplicate, id],
-                )
-                .map_err(io::Error::other)?;
-                tx.execute(
-                    "INSERT OR IGNORE INTO lan_received_files(clip_id, folder, bytes)
-                     SELECT ?1, folder, bytes FROM lan_received_files WHERE clip_id=?2",
                     params![duplicate, id],
                 )
                 .map_err(io::Error::other)?;
@@ -1021,6 +918,52 @@ fn crypt(input: &[u8], encrypt: bool, entropy: Option<&[u8]>) -> io::Result<Vec<
 mod tests {
     use super::*;
 
+    #[test]
+    fn local_history_works_with_and_without_legacy_transfer_metadata() {
+        let profile = tempfile::tempdir().unwrap();
+        let limits = Limits::from_config(&crate::config::Config::default());
+        let mut history = History::open(profile.path()).unwrap();
+        let count: i64 = history
+            .db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name GLOB 'lan_*'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+
+        let file = profile.path().join("sample.txt");
+        std::fs::write(&file, b"keep this file").unwrap();
+        let clip = Clip::from_legacy(3, file.to_string_lossy().as_bytes().to_vec(), None).unwrap();
+        history.store(&clip, limits).unwrap();
+        let id = history.list(0).unwrap()[0].id;
+        history.pin(id, true).unwrap();
+        history
+            .db
+            .execute_batch(
+                "CREATE TABLE lan_received_files(
+                clip_id INTEGER PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,
+                folder TEXT NOT NULL, bytes INTEGER NOT NULL);
+             INSERT INTO lan_received_files SELECT id, 'old', 14 FROM clips;",
+            )
+            .unwrap();
+        drop(history);
+
+        let mut reopened = History::open(profile.path()).unwrap();
+        reopened
+            .store(&Clip::from_text("New local item"), limits)
+            .unwrap();
+        let entries = reopened.list(0).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].pinned);
+        assert_eq!(entries[0].id, id);
+        assert_eq!(reopened.load(id).unwrap().unwrap().text(), clip.text());
+        reopened.remove(id).unwrap();
+        assert_eq!(std::fs::read(file).unwrap(), b"keep this file");
+        assert_eq!(reopened.list(0).unwrap().len(), 1);
+    }
+
     /// A damaged profile with zero history limits is repaired and used by the
     /// resident before the user saves it. The next capture must not trim the
     /// existing unpinned history (PR #19 review).
@@ -1107,7 +1050,7 @@ mod tests {
         store.pin(original, true).unwrap();
         store.store(&files(&new), limits).unwrap();
 
-        store.rebase_received_files(&old, &new).unwrap();
+        store.rebase_file_paths(&old, &new).unwrap();
 
         let entries = store.list(0).unwrap();
         assert_eq!(entries.len(), 1, "the stale original is merged");

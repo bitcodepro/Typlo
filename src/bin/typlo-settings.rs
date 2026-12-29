@@ -319,8 +319,6 @@ enum SettingsTab {
     Shortcuts,
     Applications,
     Clipboard,
-    #[cfg(windows)]
-    Computers,
     Snippets,
     #[cfg(any(windows, target_os = "macos"))]
     Capture,
@@ -342,8 +340,6 @@ impl SettingsTab {
         Self::Snippets,
         #[cfg(any(windows, target_os = "macos"))]
         Self::Capture,
-        #[cfg(windows)]
-        Self::Computers,
         Self::Backup,
         #[cfg(windows)]
         Self::Diagnostics,
@@ -357,8 +353,6 @@ impl SettingsTab {
             Self::Shortcuts => tr("rust.tabs.shortcuts", "Shortcuts"),
             Self::Applications => tr("rust.tabs.apps", "Apps"),
             Self::Clipboard => tr("rust.tabs.clipboard", "Clipboard"),
-            #[cfg(windows)]
-            Self::Computers => tr("rust.tabs.computers", "Computers"),
             Self::Snippets => tr("rust.tabs.snippets", "Snippets"),
             #[cfg(any(windows, target_os = "macos"))]
             Self::Capture => tr("rust.tabs.capture", "Screenshots"),
@@ -377,8 +371,6 @@ impl SettingsTab {
             Self::Shortcuts => "\u{2328}",
             Self::Applications => "\u{25A6}",
             Self::Clipboard => "\u{1F4CB}",
-            #[cfg(windows)]
-            Self::Computers => "\u{1F5A7}",
             Self::Snippets => "\u{2702}",
             #[cfg(any(windows, target_os = "macos"))]
             Self::Capture => "\u{1F4F7}",
@@ -396,8 +388,6 @@ impl SettingsTab {
             Self::General | Self::Text | Self::Shortcuts | Self::Applications => NavGroup::Typing,
             Self::Dictionary => NavGroup::Typing,
             Self::Clipboard | Self::Snippets => NavGroup::Clipboard,
-            #[cfg(windows)]
-            Self::Computers => NavGroup::Clipboard,
             #[cfg(any(windows, target_os = "macos"))]
             Self::Capture => NavGroup::Clipboard,
             Self::Backup | Self::Log => NavGroup::Data,
@@ -427,11 +417,6 @@ impl SettingsTab {
             Self::Clipboard => tr(
                 "rust.nav.clipboardHint",
                 "What clipboard history keeps and how pasting from it works.",
-            ),
-            #[cfg(windows)]
-            Self::Computers => tr(
-                "rust.nav.computersHint",
-                "Share the clipboard with another computer on your network.",
             ),
             Self::Snippets => tr(
                 "rust.nav.snippetsHint",
@@ -526,8 +511,6 @@ struct Workspace {
     /// The Log page: lines as last read, and whether only problems show.
     log_text: String,
     log_problems_only: bool,
-    #[cfg(windows)]
-    lan_clipboard: typlo_rust::lan_clipboard_view::Settings,
     #[cfg(windows)]
     resident_memory: Option<(usize, usize)>,
     #[cfg(windows)]
@@ -692,8 +675,6 @@ impl Workspace {
             .flatten();
         let dictionary = DictionaryView::new(&profile);
         #[cfg(windows)]
-        let lan_clipboard = typlo_rust::lan_clipboard_view::Settings::new(&profile);
-        #[cfg(windows)]
         let diagnostics = (page == Page::Tools)
             .then(|| typlo_rust::windows::resident_diagnostics(&profile, false))
             .and_then(Result::ok)
@@ -720,8 +701,6 @@ impl Workspace {
             history_status: HistoryStatus::default(),
             log_text: String::new(),
             log_problems_only: false,
-            #[cfg(windows)]
-            lan_clipboard,
             #[cfg(windows)]
             resident_memory: (page == Page::Tools)
                 .then(typlo_rust::windows::resident_memory)
@@ -934,18 +913,6 @@ impl Workspace {
             }
             SettingsTab::Applications => self.applications(ui),
             SettingsTab::Clipboard => self.clipboard_history(ui),
-            #[cfg(windows)]
-            SettingsTab::Computers => {
-                immediate_hint(ui);
-                heading(
-                    ui,
-                    tr(
-                        "rust.lan.heading",
-                        "Clipboard sharing with another computer",
-                    ),
-                );
-                self.lan_clipboard.show(ui, &self.profile);
-            }
             SettingsTab::Snippets => self.snippets(ui),
             #[cfg(any(windows, target_os = "macos"))]
             SettingsTab::Capture => self.screenshots(ui),
